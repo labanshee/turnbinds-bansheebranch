@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cwchar>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <windows.h>
@@ -394,9 +396,47 @@ struct Ui
     BindCapturer bind_capturer;
 
     bool dirty;
-    int tick;
     long long tick_time;
+
+    // Debug readout of frame rate and draw time; any build shows it with --stats.
+    bool stats;
+
+    // The background gradient, drawn once per window size and copied in each frame.
+    HBITMAP background;
+    SIZE background_size;
 } g_ui;
+
+// Frames are paced by the compositor rather than a WM_TIMER, whose 16 ms
+// requests Windows rounds and coalesces into an uneven 30-40 fps. A thread
+// waits for each display refresh and posts a frame message, never more than
+// one at a time, so the window updates once per refresh at any refresh rate.
+constexpr UINT WM_APP_FRAME = WM_APP + 1;
+static std::atomic<bool> g_frame_pending;
+static std::atomic<bool> g_frame_running;
+static std::thread g_frame_thread;
+
+static void start_frame_clock(HWND hwnd)
+{
+    g_frame_running = true;
+    g_frame_thread = std::thread([hwnd] {
+        while (g_frame_running) {
+            if (FAILED(DwmFlush())) {
+                Sleep(16);
+            }
+            if (!g_frame_pending.exchange(true)) {
+                PostMessageW(hwnd, WM_APP_FRAME, 0, 0);
+            }
+        }
+    });
+}
+
+static void stop_frame_clock()
+{
+    g_frame_running = false;
+    if (g_frame_thread.joinable()) {
+        g_frame_thread.join();
+    }
+}
 
 static int S(double value)
 {
@@ -1323,23 +1363,51 @@ static void paint_tip(Gdiplus::Graphics &g, HDC dc, const RECT &client)
     g_ui.tip_rect = ui::inset(r, -1, -1);
 }
 
-static void paint_background(Gdiplus::Graphics &g, const RECT &client)
+// Copies the background gradient into `area`. A full-window GDI+ gradient
+// was the single most expensive thing drawn each frame, so it is rendered
+// once per window size and blitted after that.
+static void paint_background(HDC dc, const RECT &client, const RECT &area)
 {
-    // The brush is a little taller than the window: GDI+ gradients wrap
-    // around at their edges and would leave a stray line otherwise.
-    Gdiplus::LinearGradientBrush background(Gdiplus::Rect(0, -1, client.right, client.bottom + 2), ui::color(ui::BG_TOP), ui::color(ui::BG), Gdiplus::LinearGradientModeVertical);
-    g.FillRectangle(&background, 0, 0, static_cast<INT>(client.right), static_cast<INT>(client.bottom));
+    if (g_ui.background == nullptr || g_ui.background_size.cx != client.right || g_ui.background_size.cy != client.bottom) {
+        if (g_ui.background != nullptr) {
+            DeleteObject(g_ui.background);
+        }
+        auto screen = GetDC(nullptr);
+        g_ui.background = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        ReleaseDC(nullptr, screen);
+        g_ui.background_size = {client.right, client.bottom};
+
+        auto memory = CreateCompatibleDC(dc);
+        auto prev = SelectObject(memory, g_ui.background);
+        {
+            // The brush is a little taller than the window: GDI+ gradients wrap
+            // around at their edges and would leave a stray line otherwise.
+            Gdiplus::Graphics g(memory);
+            Gdiplus::LinearGradientBrush brush(Gdiplus::Rect(0, -1, client.right, client.bottom + 2), ui::color(ui::BG_TOP), ui::color(ui::BG), Gdiplus::LinearGradientModeVertical);
+            g.FillRectangle(&brush, 0, 0, static_cast<INT>(client.right), static_cast<INT>(client.bottom));
+        }
+        SelectObject(memory, prev);
+        DeleteDC(memory);
+    }
+
+    auto memory = CreateCompatibleDC(dc);
+    auto prev = SelectObject(memory, g_ui.background);
+    BitBlt(dc, area.left, area.top, ui::width(area), ui::height(area), memory, area.left, area.top, SRCCOPY);
+    SelectObject(memory, prev);
+    DeleteDC(memory);
 }
 
 static void paint(HDC dc, const RECT &client)
 {
+    // The background goes down before GDI+ takes hold of the DC.
+    paint_background(dc, client, client);
+
     Gdiplus::Graphics g(dc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
     g_ui.hits.clear();
     g_ui.interactive = (g_ui.overlay == Overlay::NONE);
 
-    paint_background(g, client);
     paint_header(g, dc);
     if (g_ui.settings_open) {
         paint_status(g, dc, 298, 19, false);
@@ -1480,11 +1548,7 @@ static void compose(HDC screen, HDC frame, const RECT &client)
             auto t = static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency();
             auto p = ui::progress(t, 0.0, REVEAL_SWITCH);
             auto from = rc(fade.rect.left, fade.rect.top, ui::width(fade.rect), ui::height(fade.rect));
-            {
-                Gdiplus::Graphics g(out.dc);
-                g.SetClip(Gdiplus::Rect(from.left, from.top, ui::width(from), ui::height(from)));
-                paint_background(g, client);
-            }
+            paint_background(out.dc, client, from);
             auto to = from;
             OffsetRect(&to, 0, std::lround(S(6) * (1.0 - ui::ease_out_quint(p))));
             blend(out.dc, to, frame, from, ui::ease_out_cubic(p));
@@ -1497,10 +1561,7 @@ static void compose(HDC screen, HDC frame, const RECT &client)
     }
 
     LayerDC out(screen, 1, client);
-    {
-        Gdiplus::Graphics g(out.dc);
-        paint_background(g, client);
-    }
+    paint_background(out.dc, client, client);
 
     auto time = reveal_time();
     auto length = g_ui.intro ? REVEAL_INTRO : REVEAL_SWITCH;
@@ -2225,7 +2286,27 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
 
                 auto memory = CreateCompatibleDC(dc);
                 auto prev = SelectObject(memory, g_ui.buffer);
+                auto paint_start = win32::performance_counter();
                 compose(dc, memory, client);
+                if (g_ui.stats) {
+                    // Frame rate and draw time over the last second, for performance work.
+                    static long long window_start = paint_start;
+                    static int frames = 0;
+                    static double total_ms = 0.0, worst_ms = 0.0;
+                    static wchar_t stats[96] = L"";
+                    auto ms = 1000.0 * (win32::performance_counter() - paint_start) / win32::performance_counter_frequency();
+                    ++frames;
+                    total_ms += ms;
+                    worst_ms = std::max(worst_ms, ms);
+                    auto elapsed = static_cast<double>(paint_start - window_start) / win32::performance_counter_frequency();
+                    if (elapsed >= 1.0) {
+                        std::swprintf(stats, std::size(stats), L"%.0f fps  draw %.1f ms avg / %.1f max", frames / elapsed, total_ms / frames, worst_ms);
+                        window_start = paint_start;
+                        frames = 0;
+                        total_ms = worst_ms = 0.0;
+                    }
+                    text(memory, {S(6), client.bottom - S(18), client.right, client.bottom}, stats, ui::GREEN, g_ui.font_small);
+                }
                 BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
                 SelectObject(memory, prev);
                 DeleteDC(memory);
@@ -2380,12 +2461,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             click(ID_OVERLAY_CLOSE, 0);
         }
         return 0;
-    case WM_TIMER:
+    case WM_APP_FRAME:
         {
+            g_frame_pending = false;
             auto time = win32::performance_counter();
             auto dt = std::min(0.25, static_cast<double>(time - g_ui.tick_time) / win32::performance_counter_frequency());
             g_ui.tick_time = time;
-            ++g_ui.tick;
 
             // Also poll, for buttons pressed while the cursor is outside the window.
             if (g_ui.capturing != -1) {
@@ -2395,13 +2476,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 }
             }
 
-            if (g_ui.tick % 15 == 0) {
+            // Housekeeping runs on the clock, not per frame: the frame rate
+            // follows the display, which may be anything from 60 to 240 Hz.
+            auto every = [dt](double &timer, double interval) {
+                timer += dt;
+                if (timer < interval) {
+                    return false;
+                }
+                timer = std::fmod(timer, interval);
+                return true;
+            };
+            static double cursor_timer, detect_timer, save_timer, idle_timer;
+            if (every(cursor_timer, 0.25)) {
                 win32::CursorVisibilityObserver::refresh();
             }
-            if (g_ui.tick % 180 == 0) {
+            if (every(detect_timer, 3.0)) {
                 g_state.detect();
             }
-            if (g_ui.dirty && g_ui.tick % 60 == 0) {
+            if (every(save_timer, 1.0) && g_ui.dirty) {
                 save();
             }
 
@@ -2414,8 +2506,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             animate(dt);
 
-            // Full frame rate only while someone can be looking at it.
-            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || animating() || g_ui.tick % 8 == 0)) {
+            // Full frame rate only while someone can be looking at it; a
+            // background window just keeps its status current.
+            auto idle_redraw = every(idle_timer, 0.125);
+            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || animating() || idle_redraw || g_ui.stats)) {
                 InvalidateRect(hwnd, nullptr, false);
             }
         }
@@ -2531,13 +2625,14 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     g_engine.start();
 
     read_motion_setting();
+    g_ui.stats = (std::wcsstr(GetCommandLineW(), L"--stats") != nullptr);
     g_ui.reveal_pending = g_ui.motion;
     g_ui.intro = g_ui.motion;
     g_ui.enable_anim = g_state.enabled;
     g_ui.auto_sync_anim = g_state.auto_sync;
     g_ui.game_only_anim = g_state.game_only;
     g_ui.tick_time = win32::performance_counter();
-    SetTimer(hwnd, 1, 16, nullptr);
+    start_frame_clock(hwnd);
     ShowWindow(hwnd, SW_SHOWNORMAL);
 
     MSG msg;
@@ -2546,6 +2641,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
         DispatchMessageW(&msg);
     }
 
+    stop_frame_clock();
     g_engine.stop();
     save();
 
