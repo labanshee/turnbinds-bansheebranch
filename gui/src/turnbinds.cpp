@@ -498,6 +498,12 @@ static void toggle(Gdiplus::Graphics &g, int id, const RECT &r, double on)
     ui::disc(g, x, (r.top + r.bottom) / 2, radius, ui::mix(ui::DIM, ui::WHITE, on));
 }
 
+// Width a button needs to show its label in full, including letter spacing and padding.
+static int button_width(HDC dc, const wchar_t *label)
+{
+    return text_width(dc, label, g_ui.font_caps) + S(1) * std::wcslen(label) + S(24);
+}
+
 static void button(Gdiplus::Graphics &g, HDC dc, int id, int index, const RECT &r, const wchar_t *label, bool enabled = true)
 {
     auto hot = enabled ? hover(id, index) : 0.0;
@@ -553,8 +559,13 @@ static void paint_header(Gdiplus::Graphics &g, HDC dc)
     DrawIconEx(dc, S(MARGIN), S(16), g_ui.icon, S(32), S(32), 0, nullptr, DI_NORMAL);
     text(dc, rc(MARGIN + 42, 13, 230, 36), g_ui.settings_open ? L"Settings" : g_ui.title.c_str(), ui::AMBER, g_ui.font_logo);
 
-    button(g, dc, ID_SETTINGS, 0, rc(width - MARGIN - 88, 18, 88, 30), g_ui.settings_open ? L"Back" : L"Settings");
-    button(g, dc, ID_WARNING, 0, rc(width - MARGIN - 206, 18, 110, 30),
+    // Size each button to the longer of its two labels so it doesn't jump when the label changes.
+    auto right = S(width - MARGIN);
+    auto settings_w = std::max({S(88), button_width(dc, L"Settings"), button_width(dc, L"Back")});
+    button(g, dc, ID_SETTINGS, 0, {right - settings_w, S(18), right, S(48)}, g_ui.settings_open ? L"Back" : L"Settings");
+    right -= settings_w + S(8);
+    auto warning_w = std::max(button_width(dc, L"Anti-cheat info"), button_width(dc, L"Read warning"));
+    button(g, dc, ID_WARNING, 0, {right - warning_w, S(18), right, S(48)},
            g_state.warning_seen ? L"Anti-cheat info" : L"Read warning");
 }
 
@@ -614,8 +625,12 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
     auto current = std::clamp(g_engine.current(), 0, count - 1);
 
     section(g, dc, MARGIN, 80, L"TURN SPEEDS");
-    button(g, dc, ID_SPEED_REMOVE, 0, rc(MARGIN + COLUMN - 192, 76, 110, 25), L"Remove last", count > 1);
-    button(g, dc, ID_SPEED_ADD, 0, rc(MARGIN + COLUMN - 76, 76, 76, 25), L"Add speed", count < MAX_SPEEDS);
+    auto right = S(MARGIN + COLUMN);
+    auto add_w = button_width(dc, L"Add speed");
+    button(g, dc, ID_SPEED_ADD, 0, {right - add_w, S(76), right, S(101)}, L"Add speed", count < MAX_SPEEDS);
+    right -= add_w + S(6);
+    auto remove_w = button_width(dc, L"Remove last");
+    button(g, dc, ID_SPEED_REMOVE, 0, {right - remove_w, S(76), right, S(101)}, L"Remove last", count > 1);
 
     for (int i = 0; i < count; ++i) {
         auto y = 113 + i * 36;
@@ -732,8 +747,7 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
 
     if (g_state.games.size() < MAX_GAMES) {
         auto label = L"Add game";
-        int w = text_width(dc, label, g_ui.font_caps) + S(1) * std::wcslen(label) + S(24);
-        button(g, dc, ID_GAME_ADD, 0, place(w), label);
+        button(g, dc, ID_GAME_ADD, 0, place(button_width(dc, label)), label);
     }
 }
 
