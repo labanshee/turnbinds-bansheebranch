@@ -2,11 +2,11 @@
 
 Turnbinds is a Windows utility for Counter-Strike 2 and other Source games. Hold a key or mouse button to turn left or right at a steady speed using simulated mouse movement. Switch between preset speeds in-game for surf and other movement modes.
 
-The original `turnbinds.exe` was created by mat (t5mat). labanshee added the graphical interface. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
+Turnbinds was created by mat (t5mat); labanshee added the graphical interface. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
 
 ## Getting started
 
-Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Turnbinds saves changes automatically.
+Download [turnbinds-v3.exe](./turnbinds-v3.exe) and run it. Your settings are saved automatically to `turnbinds-v3.ini`, next to the exe.
 
 - The **On/Off** switch turns the binds on and off. Next to it you'll see whether Turnbinds is ready, waiting for your game, or paused.
 - Click a speed to use it, or press your next-speed key in-game. The bottom of the window reminds you which keys cycle speeds and slow you down.
@@ -15,7 +15,13 @@ Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbin
 
 ## Anti-cheat
 
-Turnbinds sends simulated mouse input. Games, servers, and anti-cheat services can restrict or block simulated input. Check the rules for the game, server, or service you play on.
+Turnbinds moves your mouse for you. It never reads or changes the game, but anti-cheat can still tell the movement isn't coming from your hand.
+
+- **FACEIT and other third-party anti-cheat:** quit Turnbinds before you play there. Those platforms ban scripts and macros that give an edge, and they can ban your account for it.
+- **Valve matchmaking:** Valve doesn't publish what VAC checks for, and automated input can get you kicked from official matches. No one can tell you it's safe there.
+- **Where to use it:** offline practice, and community surf, bhop and movement servers that allow turn binds. Rules differ from server to server, so check first.
+
+Using Turnbinds is at your own risk.
 
 ## Building from source
 
@@ -25,9 +31,4 @@ Run this from the repository root with Docker:
 docker build . -o ./build --progress=plain
 ```
 
-The build produces two 64-bit Windows executables:
-
-- `build/turnbinds-v3.exe` is the GUI from `gui/src/`. Put a copy of `turnbinds-v3.ini` next to the executable to reuse your settings.
-- `build/turnbinds.exe` is the original 2.2.0 console version from `src/`.
-
-The bundled `turnbinds.exe` uses `turnbinds.ini`. In its console, use the up and down arrows to navigate, Enter to edit a setting or rebind a control, and the left and right arrows to cycle values or toggle a setting. Press Esc or Ctrl+C to quit.
+This produces `build/turnbinds-v3.exe`, a 64-bit Windows executable built from `gui/src/`.
