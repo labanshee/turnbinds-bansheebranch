@@ -1251,7 +1251,7 @@ static const wchar_t *tip_text(int id, int index)
     case ID_ENABLE:
         return L"The master switch. While it's off, Turnbinds never touches your mouse.";
     case ID_AUTO_SYNC:
-        return L"Reads your sensitivity from CS2's config and follows it when you change it in game.";
+        return L"Takes your sensitivity and m_yaw from CS2's saved settings, so you don't have to type them in.";
     case ID_GAME_ONLY:
         return L"Turns only while one of these games is the active window. Off, the binds work everywhere.";
     case ID_BIND:
