@@ -4,11 +4,14 @@
 <img src="https://github.com/user-attachments/assets/fb9c403f-cd3b-412d-911d-9a3a7ade4b8a">
 </p>
 
-Provides external turnbinds (`+left/+right`) with customizable yawspeed for movement game modes in Source games.
+Turnbinds is a Windows tool that adds customizable left and right turn binds to Counter-Strike 2 and other Source games. It uses simulated mouse movement to turn at a steady speed while you hold a bind, which is useful for surf and other movement modes.
 
-This program aims to fill the gap created by Valve disabling access to the `cl_yawspeed`, `cl_anglespeedkey` convars in the most recent versions of Counter-Strike (CS:GO, CS2), forcing useless unchangable defaults.
+In the graphical version, you can:
 
-These convars, which control the turning speed for the `+left/+right` commands, are essential for movement game modes like surf.
+- Assign keyboard keys or mouse buttons to turn left, turn right, slow down, and switch speeds.
+- Set turn-speed presets in degrees per second and switch between them in-game.
+- Match your CS2 mouse sensitivity automatically or enter it manually.
+- Limit turning to selected games while their windows are in the foreground.
 
 - [Usage](#usage)
 - [Anti-cheat software](#anti-cheat-software)
