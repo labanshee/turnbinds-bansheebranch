@@ -11,6 +11,7 @@ Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbin
 - The **On/Off** switch turns the binds on and off. Next to it you'll see whether Turnbinds is ready, waiting for your game, or paused.
 - Click a speed to use it, or press your next-speed key in-game. The bottom of the window reminds you which keys cycle speeds and slow you down.
 - **Settings** is where you edit speeds, rebind keys, set up your mouse and choose which games Turnbinds works in. Click any number to type an exact value, or scroll over it to nudge it. Under **Mouse** you can pull your sensitivity straight from CS2, and set your DPI, slow-turn speed and `m_yaw`.
+- Everything works from the keyboard too. Tab moves between controls, Enter or Space presses, and the arrow keys nudge a slider or number (hold Shift for steps of 10). Keys 1 to 6 pick a speed.
 
 ## Anti-cheat
 

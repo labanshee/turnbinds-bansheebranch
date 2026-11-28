@@ -335,6 +335,18 @@ struct Ui
     // A number box that was just opened: the first key typed replaces its contents.
     bool edit_fresh;
 
+    // Keyboard focus. The ring only shows once the keyboard has been used,
+    // and glides from one control to the next.
+    int focus_id = ID_NONE;
+    int focus_index;
+    int return_id = ID_NONE;
+    int return_index;
+    bool keyboard;
+    double ring[4];
+    double ring_target[4];
+    double ring_alpha;
+    bool ring_shown;
+
     // New rows fade in where they appear. Rects are in layout coordinates.
     struct Fade
     {
@@ -525,6 +537,103 @@ static double hover(int id, int index = 0)
 static double press(int id, int index = 0)
 {
     return g_ui.press[id][index];
+}
+
+static bool focusable(int id)
+{
+    return id != ID_NONE && id != ID_OVERLAY && id != ID_OVERLAY_PANEL;
+}
+
+// Tab order is paint order, except that controls sharing a row go left to
+// right (the header buttons, for one, are laid out from the right edge).
+static std::vector<Hit> focus_order()
+{
+    std::vector<Hit> list;
+    for (auto &h : g_ui.hits) {
+        if (focusable(h.id)) {
+            list.push_back(h);
+        }
+    }
+    for (auto swapped = true; swapped; ) {
+        swapped = false;
+        for (size_t i = 0; i + 1 < list.size(); ++i) {
+            auto &a = list[i];
+            auto &b = list[i + 1];
+            if (std::abs(a.rect.top - b.rect.top) < S(8) && a.rect.left > b.rect.left) {
+                std::swap(a, b);
+                swapped = true;
+            }
+        }
+    }
+    return list;
+}
+
+static const Hit *focused_hit()
+{
+    for (auto &h : g_ui.hits) {
+        if (h.id == g_ui.focus_id && h.index == g_ui.focus_index) {
+            return &h;
+        }
+    }
+    return nullptr;
+}
+
+static void set_focus(int id, int index)
+{
+    g_ui.focus_id = id;
+    g_ui.focus_index = index;
+}
+
+static void move_focus(int direction)
+{
+    auto list = focus_order();
+    if (list.empty()) {
+        return;
+    }
+    int count = list.size();
+    int at = -1;
+    for (int i = 0; i < count; ++i) {
+        if (list[i].id == g_ui.focus_id && list[i].index == g_ui.focus_index) {
+            at = i;
+        }
+    }
+    // Nothing focused yet: Tab starts at the first control, Shift+Tab at the last.
+    auto next = (at < 0) ? (direction > 0 ? 0 : count - 1) : (at + direction + count) % count;
+    set_focus(list[next].id, list[next].index);
+    g_ui.keyboard = true;
+}
+
+// Painting only decides where the ring should be; animate() moves it there,
+// so it travels at the same speed however often the window repaints.
+static void paint_focus(Gdiplus::Graphics &g)
+{
+    auto h = focused_hit();
+    g_ui.ring_shown = g_ui.keyboard && h != nullptr && g_ui.editing == -1 && g_ui.capturing == -1;
+
+    if (g_ui.ring_shown) {
+        // A slider's click area is padded for easy grabbing; the ring hugs the track instead.
+        auto target = (h->id == ID_SLIDER)
+            ? ui::inset(g_ui.slider_rect[h->index], -S(7), -S(2))
+            : ui::inset(h->rect, -S(3), -S(3));
+        g_ui.ring_target[0] = target.left;
+        g_ui.ring_target[1] = target.top;
+        g_ui.ring_target[2] = target.right;
+        g_ui.ring_target[3] = target.bottom;
+
+        // Appearing from nothing, the ring starts where it's going rather than flying in.
+        if (g_ui.ring_alpha < 0.05 || !g_ui.motion) {
+            std::copy(std::begin(g_ui.ring_target), std::end(g_ui.ring_target), std::begin(g_ui.ring));
+        }
+    }
+    if (g_ui.ring_alpha < 0.01) {
+        return;
+    }
+
+    RECT r = {
+        static_cast<LONG>(std::lround(g_ui.ring[0])), static_cast<LONG>(std::lround(g_ui.ring[1])),
+        static_cast<LONG>(std::lround(g_ui.ring[2])), static_cast<LONG>(std::lround(g_ui.ring[3]))
+    };
+    ui::chamfer_outline(g, r, S(6), ui::AMBER, g_ui.ring_alpha, std::max(1.5, 1.5 * g_ui.scale));
 }
 
 static bool expanded_view();
@@ -1168,6 +1277,8 @@ static void paint(HDC dc, const RECT &client)
             paint_game_picker(g, dc, g_ui.overlay_anim);
         }
     }
+
+    paint_focus(g);
 }
 
 static std::vector<Band> reveal_bands()
@@ -1547,6 +1658,12 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
             finish_edit(wParam == VK_RETURN);
             return 0;
         }
+        // Tab keeps the value and moves on, as it would in any form.
+        if (wParam == VK_TAB) {
+            finish_edit(true);
+            move_focus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            return 0;
+        }
         // Moving the caret means the user wants to edit, not replace.
         if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END) {
             set_edit_fresh(false);
@@ -1557,7 +1674,7 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
         break;
     case WM_CHAR:
         // The edit control would beep on these.
-        if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
+        if (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB) {
             return 0;
         }
         // The first key typed into a fresh box replaces what was there.
@@ -1618,10 +1735,17 @@ static void open_overlay(Overlay overlay)
     if (!was_expanded) {
         resize_view();
     }
+
+    // Focus moves into the panel, onto its way out, and comes back on close.
+    g_ui.return_id = g_ui.focus_id;
+    g_ui.return_index = g_ui.focus_index;
+    set_focus(ID_OVERLAY_CLOSE, 0);
 }
 
 static void close_overlay()
 {
+    set_focus(g_ui.return_id, g_ui.return_index);
+    g_ui.return_id = ID_NONE;
     g_ui.overlay = Overlay::NONE;
     if (!expanded_view()) {
         g_ui.overlay_anim = 0.0;
@@ -1725,6 +1849,67 @@ static void click(int id, int index)
     }
 }
 
+// Keyboard control: Tab moves focus, Enter or Space presses, arrows adjust.
+// Returns whether the key was used.
+static bool focus_key(WPARAM vk, bool repeat)
+{
+    // A panel that is still fading in can't be read yet, so it can't be answered either.
+    if (g_ui.overlay != Overlay::NONE && (intro_running() || g_ui.overlay_anim < 0.5)) {
+        return false;
+    }
+
+    auto shift = GetKeyState(VK_SHIFT) < 0;
+    if (vk == VK_TAB) {
+        move_focus(shift ? -1 : 1);
+        return true;
+    }
+
+    // The number keys pick a speed directly, from anywhere outside a panel.
+    int count = g_state.yawspeeds.size();
+    if (g_ui.overlay == Overlay::NONE && vk >= '1' && vk < '1' + count) {
+        click(ID_SPEED_CHIP, vk - '1');
+        return true;
+    }
+
+    auto h = focused_hit();
+    if (h == nullptr) {
+        return false;
+    }
+    auto id = h->id;
+    auto index = h->index;
+
+    if (vk == VK_RETURN || vk == VK_SPACE) {
+        // One press per keypress: holding Space mustn't flick a switch back and forth.
+        if (id == ID_SLIDER || repeat) {
+            return true;
+        }
+        g_ui.keyboard = true;
+        g_ui.press[id][index] = 1.0;
+        click(id, index);
+        return true;
+    }
+
+    auto up = (vk == VK_RIGHT || vk == VK_UP);
+    auto down = (vk == VK_LEFT || vk == VK_DOWN);
+    if (!up && !down) {
+        return false;
+    }
+    g_ui.keyboard = true;
+
+    if (id == ID_SLIDER || id == ID_VALUE) {
+        nudge(index, (up ? 1 : -1) * (shift ? 10 : 1));
+        return true;
+    }
+    if (id == ID_SPEED_CHIP) {
+        // The chips behave like a radio group: arrows move the selection with the focus.
+        auto next = std::clamp(index + (up ? 1 : -1), 0, count - 1);
+        click(ID_SPEED_CHIP, next);
+        set_focus(ID_SPEED_CHIP, next);
+        return true;
+    }
+    return false;
+}
+
 // Shift, Ctrl and Alt arrive without a side. Binds are stored per side.
 static int sided_vk(WPARAM vk, LPARAM lParam)
 {
@@ -1768,6 +1953,11 @@ static void animate(double dt)
     }
 
     g_ui.time += dt;
+
+    for (int i = 0; i < 4; ++i) {
+        ui::ease(g_ui.ring[i], g_ui.ring_target[i], dt, g_ui.motion ? 26.0 : 1e6);
+    }
+    ui::ease(g_ui.ring_alpha, g_ui.ring_shown ? 1.0 : 0.0, dt, g_ui.motion ? 20.0 : 1e6);
 
     // With animations turned off in Windows, things change state instantly.
     auto rate = [](double r) { return g_ui.motion ? r : 1e6; };
@@ -1820,7 +2010,9 @@ static bool animating()
     int count = g_state.yawspeeds.size();
     double current = std::clamp(g_engine.current(), 0, count - 1);
     return intro_running() || revealing() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
-        || g_ui.status_fade < 1.0 || !g_ui.fades.empty();
+        || g_ui.status_fade < 1.0 || !g_ui.fades.empty()
+        || (g_ui.ring_alpha > 0.0 && g_ui.ring_alpha < 1.0)
+        || (g_ui.ring_alpha > 0.0 && !std::equal(std::begin(g_ui.ring), std::end(g_ui.ring), std::begin(g_ui.ring_target)));
 }
 
 static void read_motion_setting()
@@ -1961,6 +2153,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             auto hit = hit_test(point);
             set_hot(hit);
+
+            // A click hides the focus ring but moves focus, so Tab carries on from here.
+            g_ui.keyboard = false;
+            if (hit != nullptr && focusable(hit->id)) {
+                set_focus(hit->id, hit->index);
+            }
             if (hit != nullptr) {
                 g_ui.down_id = hit->id;
                 g_ui.down_index = hit->index;
@@ -2025,6 +2223,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         }
         if (uMsg == WM_SYSKEYDOWN) {
             break;
+        }
+        if (focus_key(wParam, (lParam & (1 << 30)) != 0)) {
+            InvalidateRect(hwnd, nullptr, false);
+            return 0;
         }
         if (g_ui.overlay == Overlay::NONE) {
             if (wParam == VK_ESCAPE && g_ui.settings_open) {
