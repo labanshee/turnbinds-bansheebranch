@@ -1,95 +1,30 @@
-<h1 align="center"><img src="https://user-images.githubusercontent.com/16616463/182579363-4bce6231-b03d-40fb-859e-2b49b4929c15.png" width="24" height="23"> turnbinds</h1>
+# Turnbinds
 
-<p align="center">
-<img src="https://github.com/user-attachments/assets/fb9c403f-cd3b-412d-911d-9a3a7ade4b8a">
-</p>
+Turnbinds is a Windows utility for Counter-Strike 2 and other Source games. Hold a key or mouse button to turn left or right at a steady speed using simulated mouse movement. Switch between preset speeds in-game for surf and other movement modes.
 
-Turnbinds is a Windows tool that adds customizable left and right turn binds to Counter-Strike 2 and other Source games. It uses simulated mouse movement to turn at a steady speed while you hold a bind, which is useful for surf and other movement modes.
+The original `turnbinds.exe` was created by mat (t5mat). labanshee added the graphical interface. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
 
-The original `turnbinds.exe` was created by mat (t5mat). The graphical interface was added by labanshee. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
+## Getting started
 
-In the graphical version, you can:
+Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Version 3.0.0 saves changes to its settings automatically.
 
-- Assign keyboard keys or mouse buttons to turn left, turn right, slow down, and switch speeds.
-- Set turn-speed presets in degrees per second and switch between them in-game.
-- Match your CS2 mouse sensitivity automatically or enter it manually.
-- Limit turning to selected games while their windows are in the foreground.
+1. Under **Controls**, click a binding and press the key or mouse button you want to use. You can bind **Turn left**, **Turn right**, **Slow-down key (hold)**, and **Switch speed**.
+2. Under **Turn Speeds**, set your presets in degrees per second. Use **+** or **−** to add or remove a preset. The app shows how long a full 360° turn takes at each speed. Press your **Switch speed** bind in-game to cycle through the presets.
+3. Under **Mouse**, enable **Match my CS2 settings automatically** or enter your in-game sensitivity manually. Set **Mouse DPI** to see the estimated mouse travel for a full turn. Set **Slow-down key speed** to the percentage of the current preset you want while holding the slow-down bind. The advanced `m_yaw` field lets you match a custom in-game value.
+4. Under **Games**, enable **Only turn while one of these games is in front** to restrict turn binds to the selected games. Use **Add a game** to edit the list, and the bottom toggle to turn the binds on or off.
 
-- [Usage](#usage)
-- [Anti-cheat software](#anti-cheat-software)
-- [Development](#development)
+## Anti-cheat
 
-## Usage
+Turnbinds sends simulated mouse input. Games, servers, and anti-cheat services can restrict or block simulated input. Check the rules for the game, server, or service you play on.
 
-[Download](https://github.com/t5mat/turnbinds/releases/latest/download/turnbinds.exe) and run `turnbinds.exe`.
+## Building the console version
 
-Settings are stored in `<exe-name>.ini`.
+The C++ source in `src/` builds the original console-based Turnbinds 2.2.0. The Windows GUI is distributed here as the bundled `turnbinds-v3.exe`.
 
-### Basic controls
+Run this from the repository root with Docker to build the 64-bit Windows console executable at `build/turnbinds.exe`:
 
-- **Esc/CTRL+C** - quit
-- **Up/down arrows** - navigate
-- **Return** - rebind key/edit variable
-- **Left/right arrows** - cycle between values/switch on/off
+```sh
+docker build . -o ./build --progress=plain
+```
 
-### Variables
-
-- *cl_yawspeed* - The desired turning speed
-- *sensitivity* - Should match your in-game `sensitivity` value
-- *cl_anglespeedkey* - The factor by which *cl_yawspeed* is scaled while holding down the *+speed* key
-- *m_yaw* - Should match your in-game `m_yaw` value
-
-Each of these can have multiple values (space-delimited), which are cycleable while in-game by pressing the *cycle* key (less useful for *m_yaw*).
-
-You can use this program in a number of different ways,
-- cycle between multiple *cl_yawspeed* values while using *cl_anglespeedkey* as a constant "slowdown" factor (the more common approach)
-- have a single sensible *cl_yawspeed* and cycle between multiple *cl_anglespeedkey* values
-- cycle both *cl_yawspeed* and *cl_anglespeedkey*
-
-<blockquote>
-
-<p>Optionally, you'd might want to cycle between <i>sensitivity</i> values (increasing both <i>cl_yawspeed</i> and <i>sensitivity</i> for sharper turns).</p>
-<p>In this case, the program's <i>sensitivity</i> and the in-game <code>sensitivity</code> need to be kept in sync. This is because the program is external to the game and cannot control your in-game <code>sensitivity</code> - <i>sensitivity</i> values in the program are only used to calculate the correct turning speed.</p>
-<p>You'd want to bind your <i>cycle</i> key in-game to cycle between your <i>sensitivity</i> values, and make sure the in-game <code>sensitivity</code> and the program's current <i>sensitivity</i> value are the same.</p>
-
-<p>
-So, for this config:
-<pre>
-cycle             : X1 Mouse Button
-cl_yawspeed       : 120 <i>[210]</i> 300
-sensitivity       : 1.0 <i>[2.0]</i> 3.0
-</pre>
-</p>
-
-<p>
-Run the following in-game commands:
-<pre>
-bind MOUSE4 "toggle sensitivity 1.0 2.0 3.0"
-sensitivity 2.0
-</pre>
-</p>
-
-</blockquote>
-
-### Developer settings
-
-Navigate down until the selector is hidden and press **Return** to enter developer mode.
-
-- *rate* (default 1000) - maximum number of simulated mouse inputs per second, lower values decrease CPU usage in favor of turn smoothness
-- *sleep* (default 3500) - main loop sleep duration (measured in 100ns units, 3500 = 0.35ms), higher values decrease input polling rate and overall CPU usage
-
-## Anti-cheat software
-
-The program does not patch or inject anything into the game.
-
-Apart from simulating mouse input, it doesn't really do anything suspicious.
-
-It would be fair to say it's as VAC bannable as an AutoHotkey script.
-
-Standalone anti-cheat software (FACEIT AC, ...) can easily detect mouse movement simulation, and either prevent it or completely prevent the program from running.
-
-## Development
-
-To build into `./build`:
-
-```docker build . -o ./build --progress=plain```
+The bundled `turnbinds.exe` uses `turnbinds.ini`. In its console, use the up and down arrows to navigate, Enter to edit a setting or rebind a control, and the left and right arrows to cycle values or toggle a setting. Press Esc or Ctrl+C to quit.
