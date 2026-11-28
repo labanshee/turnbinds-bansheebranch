@@ -869,8 +869,9 @@ static void paint_controls(Gdiplus::Graphics &g, HDC dc)
         ui::chamfer(g, r, S(6), capturing ? ui::FIELD : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), capturing ? listening : ui::mix(ui::BORDER, ui::AMBER, hot * 0.8));
 
         if (capturing) {
-            text(dc, {r.left + S(12), r.top, r.right - S(84), r.bottom}, L"Press any key or button", ui::AMBER, g_ui.font_small);
-            text(dc, {r.right - S(84), r.top, r.right - S(12), r.bottom}, L"Esc to cancel", ui::DIM, g_ui.font_small, DT_RIGHT);
+            // The field is too narrow for both, so the way out sits on the label line above.
+            text(dc, ui::inset(r, S(12), 0), L"Press a key or mouse button", ui::AMBER, g_ui.font_small);
+            text(dc, rc(x, y, 221, 14), L"Esc to cancel", ui::FAINT, g_ui.font_small, DT_RIGHT);
         } else {
             wchar_t name[64];
             if (!win32::get_vk_string(g_state.binds[i], name, std::size(name))) {
@@ -1912,6 +1913,11 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             if (wParam == VK_ESCAPE && g_ui.settings_open) {
                 click(ID_SETTINGS, 0);
             }
+            return 0;
+        }
+        // Until the panel has mostly faded in, nobody can have read it, so
+        // Enter mustn't accept the warning sight unseen.
+        if (intro_running() || g_ui.overlay_anim < 0.5) {
             return 0;
         }
         if (wParam == VK_ESCAPE) {

@@ -13,7 +13,7 @@ BEGIN
             VALUE "InternalName", "turnbinds"
             VALUE "LegalCopyright", "https://github.com/t5mat/turnbinds"
             VALUE "OriginalFilename", "turnbinds-v3.exe"
-            VALUE "ProductName", "turnbinds"
+            VALUE "ProductName", "Turnbinds"
             VALUE "ProductVersion", "3.0.1"
         END
     END

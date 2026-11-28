@@ -8,9 +8,9 @@ The original `turnbinds.exe` was created by mat (t5mat). labanshee added the gra
 
 Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Turnbinds saves changes automatically.
 
-- Use **On/Off** to enable or disable the turn binds. The status beside it shows whether Turnbinds is ready, waiting for a selected game, or paused.
-- Click a turn speed to select it, or use your cycle bind in-game. The main window also shows your cycle and slowdown binds.
-- Open **Settings** to edit speeds, rebind controls, calibrate your mouse, or choose which games can use turn binds. Click a speed value to enter it exactly. **Calibration** includes automatic CS2 settings matching, sensitivity, DPI, slowdown percentage, and `m_yaw`.
+- The **On/Off** switch turns the binds on and off. Next to it you'll see whether Turnbinds is ready, waiting for your game, or paused.
+- Click a speed to use it, or press your next-speed key in-game. The bottom of the window reminds you which keys cycle speeds and slow you down.
+- **Settings** is where you edit speeds, rebind keys, set up your mouse and choose which games Turnbinds works in. Click any number to type an exact value, or scroll over it to nudge it. Under **Mouse** you can pull your sensitivity straight from CS2, and set your DPI, slow-turn speed and `m_yaw`.
 
 ## Anti-cheat
 
