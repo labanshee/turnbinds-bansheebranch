@@ -347,6 +347,16 @@ struct Ui
     double ring_alpha;
     bool ring_shown;
 
+    // Tooltips: shown once the pointer (or keyboard focus) has rested on a control a moment.
+    int tip_source_id = ID_NONE;
+    int tip_source_index;
+    double tip_rest;
+    int tip_id = ID_NONE;
+    int tip_index;
+    double tip_anim;
+    bool draw_tip = true;
+    RECT tip_rect;
+
     // New rows fade in where they appear. Rects are in layout coordinates.
     struct Fade
     {
@@ -1234,6 +1244,76 @@ static void paint_game_picker(Gdiplus::Graphics &g, HDC dc, double shown)
     button(g, dc, ID_OVERLAY_CLOSE, 0, {right - S(150), y, right, y + S(34)}, L"CANCEL");
 }
 
+// Only the controls whose purpose isn't obvious from their label get a tip.
+static const wchar_t *tip_text(int id, int index)
+{
+    switch (id) {
+    case ID_ENABLE:
+        return L"The master switch. While it's off, Turnbinds never touches your mouse.";
+    case ID_AUTO_SYNC:
+        return L"Reads your sensitivity from CS2's config and follows it when you change it in game.";
+    case ID_GAME_ONLY:
+        return L"Turns only while one of these games is the active window. Off, the binds work everywhere.";
+    case ID_BIND:
+        return L"Click, then press the key or mouse button you want. Esc leaves it as it was.";
+    case ID_SPEED_REMOVE:
+        return L"Removes the bottom speed.";
+    case ID_GAME_REMOVE:
+        return L"Take this game off the list.";
+    case ID_SLIDER:
+    case ID_VALUE:
+        switch (index) {
+        case SLOT_SENSITIVITY:
+            return L"Your in-game sensitivity. Turnbinds needs it to turn at the speeds you set.";
+        case SLOT_DPI:
+            return L"Your mouse's DPI, from its own software. Only used for the cm per 360° figure.";
+        case SLOT_ANGLESPEEDKEY:
+            return L"How fast you turn while holding the slow-turn key, as a share of the current speed.";
+        case SLOT_YAW:
+            return L"Leave this at 0.022 unless you've changed m_yaw in the game.";
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static void paint_tip(Gdiplus::Graphics &g, HDC dc, const RECT &client)
+{
+    auto body = (g_ui.tip_anim > 0.0) ? tip_text(g_ui.tip_id, g_ui.tip_index) : nullptr;
+    const Hit *anchor = nullptr;
+    for (auto &h : g_ui.hits) {
+        if (h.id == g_ui.tip_id && h.index == g_ui.tip_index) {
+            anchor = &h;
+        }
+    }
+    if (body == nullptr || anchor == nullptr) {
+        SetRectEmpty(&g_ui.tip_rect);
+        return;
+    }
+
+    // As narrow as the text allows, up to a comfortable reading width.
+    auto pad_x = S(11);
+    auto pad_y = S(7);
+    RECT measure = {0, 0, S(250), 0};
+    auto prev = SelectObject(dc, g_ui.font_small);
+    DrawTextW(dc, body, -1, &measure, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, prev);
+    auto w = ui::width(measure) + 2 * pad_x;
+    auto h = ui::height(measure) + 2 * pad_y;
+
+    // Below the control, centred on it, or above it if there's no room below.
+    auto &a = anchor->rect;
+    auto x = std::clamp(static_cast<int>(a.left + a.right - w) / 2, S(8), static_cast<int>(client.right) - w - S(8));
+    auto below = (a.bottom + S(8) + h <= client.bottom - S(8));
+    auto y = below ? a.bottom + S(8) : a.top - S(8) - h;
+    y += std::lround((below ? -1 : 1) * S(4) * (1.0 - ui::ease_out_cubic(g_ui.tip_anim)));
+
+    RECT r = {x, y, x + w, y + h};
+    ui::chamfer(g, r, S(5), ui::PANEL, ui::BORDER);
+    paragraph(dc, {r.left + pad_x, r.top + pad_y, r.right - pad_x, r.top + pad_y}, body, ui::TEXT, g_ui.font_small, true);
+    g_ui.tip_rect = ui::inset(r, -1, -1);
+}
+
 static void paint_background(Gdiplus::Graphics &g, const RECT &client)
 {
     // The brush is a little taller than the window: GDI+ gradients wrap
@@ -1279,6 +1359,9 @@ static void paint(HDC dc, const RECT &client)
     }
 
     paint_focus(g);
+    if (g_ui.draw_tip) {
+        paint_tip(g, dc, client);
+    }
 }
 
 static std::vector<Band> reveal_bands()
@@ -1364,6 +1447,17 @@ static void compose(HDC screen, HDC frame, const RECT &client)
         g_ui.draw_panel = true;
         paint(frame, client);
         blend(page.dc, g_ui.panel_rect, frame, g_ui.panel_rect, ui::ease_out_cubic(g_ui.overlay_anim));
+        BitBlt(frame, 0, 0, client.right, client.bottom, page.dc, 0, 0, SRCCOPY);
+    } else if (g_ui.motion && g_ui.tip_anim > 0.0 && g_ui.tip_anim < 1.0) {
+        // Same trick for a tooltip fading in or out.
+        LayerDC page(screen, 0, client);
+        g_ui.draw_tip = false;
+        paint(page.dc, client);
+        g_ui.draw_tip = true;
+        paint(frame, client);
+        if (!IsRectEmpty(&g_ui.tip_rect)) {
+            blend(page.dc, g_ui.tip_rect, frame, g_ui.tip_rect, ui::ease_out_cubic(g_ui.tip_anim));
+        }
         BitBlt(frame, 0, 0, client.right, client.bottom, page.dc, 0, 0, SRCCOPY);
     } else {
         paint(frame, client);
@@ -1976,6 +2070,33 @@ static void animate(double dt)
     }
     ui::ease(g_ui.chip_anim, current, dt, rate(18.0));
 
+    // Tooltips follow the pointer, or keyboard focus when the keyboard is in use.
+    int source_id = ID_NONE;
+    auto source_index = 0;
+    if (g_ui.keyboard) {
+        source_id = g_ui.focus_id;
+        source_index = g_ui.focus_index;
+    } else if (g_ui.tracking && g_ui.down_id == ID_NONE) {
+        source_id = g_ui.hot_id;
+        source_index = g_ui.hot_index;
+    }
+    if (source_id != g_ui.tip_source_id || source_index != g_ui.tip_source_index) {
+        g_ui.tip_source_id = source_id;
+        g_ui.tip_source_index = source_index;
+        g_ui.tip_rest = 0.0;
+    } else {
+        g_ui.tip_rest += dt;
+    }
+    auto tip_wanted = g_ui.tip_rest > 0.6 && g_ui.overlay == Overlay::NONE && g_ui.editing == -1 && g_ui.capturing == -1
+        && tip_text(source_id, source_index) != nullptr;
+    if (tip_wanted && (source_id != g_ui.tip_id || source_index != g_ui.tip_index)) {
+        // A different control: the old tip goes at once, the new one fades in.
+        g_ui.tip_id = source_id;
+        g_ui.tip_index = source_index;
+        g_ui.tip_anim = 0.0;
+    }
+    ui::ease(g_ui.tip_anim, tip_wanted ? 1.0 : 0.0, dt, rate(tip_wanted ? 16.0 : 24.0));
+
     for (auto &flash : g_ui.flash) {
         ui::ease(flash, 0.0, dt, rate(5.0));
     }
@@ -2011,6 +2132,7 @@ static bool animating()
     double current = std::clamp(g_engine.current(), 0, count - 1);
     return intro_running() || revealing() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
         || g_ui.status_fade < 1.0 || !g_ui.fades.empty()
+        || (g_ui.tip_anim > 0.0 && g_ui.tip_anim < 1.0)
         || (g_ui.ring_alpha > 0.0 && g_ui.ring_alpha < 1.0)
         || (g_ui.ring_alpha > 0.0 && !std::equal(std::begin(g_ui.ring), std::end(g_ui.ring), std::begin(g_ui.ring_target)));
 }
@@ -2156,6 +2278,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
 
             // A click hides the focus ring but moves focus, so Tab carries on from here.
             g_ui.keyboard = false;
+
+            // Clicking means the user knows what they're doing: no tip until the pointer moves on.
+            g_ui.tip_rest = -1e9;
+            g_ui.tip_anim = 0.0;
             if (hit != nullptr && focusable(hit->id)) {
                 set_focus(hit->id, hit->index);
             }
