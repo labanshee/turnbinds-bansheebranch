@@ -398,9 +398,6 @@ struct Ui
     bool dirty;
     long long tick_time;
 
-    // Debug readout of frame rate and draw time; any build shows it with --stats.
-    bool stats;
-
     // The background gradient, drawn once per window size and copied in each frame.
     HBITMAP background;
     SIZE background_size;
@@ -2286,27 +2283,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
 
                 auto memory = CreateCompatibleDC(dc);
                 auto prev = SelectObject(memory, g_ui.buffer);
-                auto paint_start = win32::performance_counter();
                 compose(dc, memory, client);
-                if (g_ui.stats) {
-                    // Frame rate and draw time over the last second, for performance work.
-                    static long long window_start = paint_start;
-                    static int frames = 0;
-                    static double total_ms = 0.0, worst_ms = 0.0;
-                    static wchar_t stats[96] = L"";
-                    auto ms = 1000.0 * (win32::performance_counter() - paint_start) / win32::performance_counter_frequency();
-                    ++frames;
-                    total_ms += ms;
-                    worst_ms = std::max(worst_ms, ms);
-                    auto elapsed = static_cast<double>(paint_start - window_start) / win32::performance_counter_frequency();
-                    if (elapsed >= 1.0) {
-                        std::swprintf(stats, std::size(stats), L"%.0f fps  draw %.1f ms avg / %.1f max", frames / elapsed, total_ms / frames, worst_ms);
-                        window_start = paint_start;
-                        frames = 0;
-                        total_ms = worst_ms = 0.0;
-                    }
-                    text(memory, {S(6), client.bottom - S(18), client.right, client.bottom}, stats, ui::GREEN, g_ui.font_small);
-                }
                 BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
                 SelectObject(memory, prev);
                 DeleteDC(memory);
@@ -2509,7 +2486,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             // Full frame rate only while someone can be looking at it; a
             // background window just keeps its status current.
             auto idle_redraw = every(idle_timer, 0.125);
-            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || animating() || idle_redraw || g_ui.stats)) {
+            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || animating() || idle_redraw)) {
                 InvalidateRect(hwnd, nullptr, false);
             }
         }
@@ -2625,7 +2602,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     g_engine.start();
 
     read_motion_setting();
-    g_ui.stats = (std::wcsstr(GetCommandLineW(), L"--stats") != nullptr);
     g_ui.reveal_pending = g_ui.motion;
     g_ui.intro = g_ui.motion;
     g_ui.enable_anim = g_state.enabled;
