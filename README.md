@@ -6,6 +6,8 @@
 
 Turnbinds is a Windows tool that adds customizable left and right turn binds to Counter-Strike 2 and other Source games. It uses simulated mouse movement to turn at a steady speed while you hold a bind, which is useful for surf and other movement modes.
 
+The original `turnbinds.exe` was created by mat (t5mat). The graphical interface was added by labanshee. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
+
 In the graphical version, you can:
 
 - Assign keyboard keys or mouse buttons to turn left, turn right, slow down, and switch speeds.
