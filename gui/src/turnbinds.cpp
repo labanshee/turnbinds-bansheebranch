@@ -709,11 +709,30 @@ static void start_surge(const RECT &client)
     g_ui.wave_start = win32::performance_counter();
 }
 
+// Whether the surge has uncovered this point yet. Anywhere, once it's over.
+static bool surge_revealed(POINT point)
+{
+    if (g_ui.wave != Ui::Wave::SURGE || !wave_running() || g_ui.surge.bitmap == nullptr) {
+        return true;
+    }
+    auto dx = std::lround(wave::surge_x(g_ui.surge, wave_time()));
+    std::vector<POINT> cut = g_ui.surge.cut;
+    for (auto &p : cut) {
+        p.x += dx;
+    }
+    auto region = CreatePolygonRgn(cut.data(), static_cast<int>(cut.size()), WINDING);
+    auto inside = PtInRegion(region, point.x, point.y);
+    DeleteObject(region);
+    return inside;
+}
+
 // Leaving Settings. Twice within a few seconds and it's the quick, faint
 // version: someone flicking back and forth shouldn't have to watch it again.
 static void start_wash(int width, int height)
 {
     g_ui.wave = Ui::Wave::NONE;
+    // Settings may have been left before its own reveal finished.
+    g_ui.reveal_start = 0;
     if (!g_ui.motion) {
         return;
     }
@@ -1946,7 +1965,9 @@ static void click(int id, int index)
         resize_view();
         if (g_ui.settings_open) {
             // Cuts short a wash still running from the last exit.
-            g_ui.wave = Ui::Wave::NONE;
+            if (g_ui.wave == Ui::Wave::WASH) {
+                g_ui.wave = Ui::Wave::NONE;
+            }
             start_reveal();
         } else {
             RECT client;
@@ -2212,6 +2233,8 @@ static void animate(double dt)
     // The surge is a large picture; let it go once it has passed.
     if (g_ui.wave == Ui::Wave::SURGE && !wave_running()) {
         g_ui.wave = Ui::Wave::NONE;
+    }
+    if (g_ui.wave != Ui::Wave::SURGE && g_ui.surge.bitmap != nullptr) {
         wave::release(g_ui.surge);
     }
 }
@@ -2364,10 +2387,16 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
+            POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+            // Nothing to press where the surge hasn't uncovered the page yet.
+            if (!surge_revealed(point)) {
+                return 0;
+            }
+
             finish_edit(true);
             SetFocus(hwnd);
 
-            POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             auto hit = hit_test(point);
             set_hot(hit);
 
