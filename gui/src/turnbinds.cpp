@@ -195,7 +195,7 @@ static Engine g_engine;
 
 // The layout is written for a 96 DPI window of this size and scaled from there.
 constexpr auto WIDTH = 980;
-constexpr auto HEIGHT = 582;
+constexpr auto HEIGHT = 540;
 constexpr auto HOME_WIDTH = 664;
 constexpr auto HOME_HEIGHT = 206;
 constexpr auto MARGIN = 20;
@@ -839,7 +839,7 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
         slider(g, i, rc(MARGIN + 70, y + 5, 196, 18));
         value_box(g, dc, i, rc(MARGIN + 278, y + 2, 64, 24));
         text(dc, rc(MARGIN + 347, y, 24, 28), L"°/s", ui::FAINT, g_ui.font_small);
-        text(dc, rc(MARGIN + 366, y, COLUMN - 366, 28), format(L"360° in %ls s", number(360.0 / g_state.yawspeeds[i], 2).c_str()).c_str(), selected ? ui::TEXT : ui::FAINT, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(MARGIN + 366, y, COLUMN - 366, 28), format(L"360° in %.1f s", 360.0 / g_state.yawspeeds[i]).c_str(), selected ? ui::TEXT : ui::FAINT, g_ui.font_small, DT_RIGHT);
     }
 
     // The column is mostly empty with a few speeds, so the tips sit right under them.
