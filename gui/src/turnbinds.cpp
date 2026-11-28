@@ -22,6 +22,7 @@
 #include "game.hpp"
 #include "engine.hpp"
 #include "ui.hpp"
+#include "wave.hpp"
 
 using namespace common;
 
@@ -286,7 +287,6 @@ struct Ui
     HWND edit;
     WNDPROC edit_proc;
     HINSTANCE instance;
-    HICON icon;
     HBRUSH edit_brush;
     HBITMAP buffer;
     SIZE buffer_size;
@@ -370,21 +370,27 @@ struct Ui
     // Off when Windows is set to show fewer animations.
     bool motion = true;
 
-    // Content fades and rises into place on startup and when the view changes.
+    // Opening Settings: content fades and rises into place.
     long long reveal_start;
     double reveal_length;
-    bool reveal_pending = true;
-    bool intro;
+
+    // The wave: the surge that washes the window in on startup, and the
+    // wash that runs back across it when leaving Settings. Neither blocks
+    // input; they only draw over a page that already works.
+    enum class Wave { NONE, SURGE, WASH };
+    Wave wave;
+    long long wave_start;
+    bool surge_pending = true;
+    bool wash_quick;
+    long long last_wash;
+    wave::Sprite surge;
+    wave::Sprite wash;
 
     // Extra buffers for blending the reveal and the overlay panel.
     HBITMAP layer[2];
     SIZE layer_size;
     bool draw_panel = true;
     RECT panel_rect;
-
-    // The header icon as straight pixels, so it can be rotated during the intro.
-    std::vector<UINT32> icon_pixels;
-    int icon_size;
 
     bool settings_open;
     Overlay overlay;
@@ -463,47 +469,6 @@ static void create_scaled_resources()
 
     if (g_ui.edit != nullptr) {
         SendMessageW(g_ui.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font_value), true);
-    }
-
-    // The header icon is scaled along with the text.
-    if (g_ui.icon != nullptr) {
-        DestroyIcon(g_ui.icon);
-    }
-    g_ui.icon = static_cast<HICON>(LoadImageW(g_ui.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, S(32), S(32), LR_DEFAULTCOLOR));
-
-    // GDI+ can't be trusted to keep an icon's alpha (Bitmap::FromHICON drops
-    // it), so read the colour bitmap ourselves. Icons without alpha just
-    // aren't rotated.
-    g_ui.icon_pixels.clear();
-    ICONINFO info = {};
-    if (g_ui.icon != nullptr && GetIconInfo(g_ui.icon, &info)) {
-        BITMAP bm = {};
-        if (info.hbmColor != nullptr && GetObjectW(info.hbmColor, sizeof(bm), &bm) && bm.bmBitsPixel == 32 && bm.bmWidth == bm.bmHeight) {
-            BITMAPINFO bi = {};
-            bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-            bi.bmiHeader.biWidth = bm.bmWidth;
-            bi.bmiHeader.biHeight = -bm.bmHeight;
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            bi.bmiHeader.biCompression = BI_RGB;
-
-            std::vector<UINT32> pixels(bm.bmWidth * bm.bmHeight);
-            auto dc = GetDC(nullptr);
-            auto rows = GetDIBits(dc, info.hbmColor, 0, bm.bmHeight, pixels.data(), &bi, DIB_RGB_COLORS);
-            ReleaseDC(nullptr, dc);
-
-            auto has_alpha = std::any_of(pixels.begin(), pixels.end(), [](UINT32 p) { return (p >> 24) != 0; });
-            if (rows == bm.bmHeight && has_alpha) {
-                g_ui.icon_pixels = std::move(pixels);
-                g_ui.icon_size = bm.bmWidth;
-            }
-        }
-        if (info.hbmColor != nullptr) {
-            DeleteObject(info.hbmColor);
-        }
-        if (info.hbmMask != nullptr) {
-            DeleteObject(info.hbmMask);
-        }
     }
 }
 
@@ -710,9 +675,56 @@ static bool revealing()
     return reveal_time() < g_ui.reveal_length;
 }
 
+static double wave_time()
+{
+    return static_cast<double>(win32::performance_counter() - g_ui.wave_start) / win32::performance_counter_frequency();
+}
+
+static bool wave_running()
+{
+    switch (g_ui.wave) {
+    case Ui::Wave::SURGE:
+        return wave_time() < wave::SURGE_LENGTH;
+    case Ui::Wave::WASH:
+        return wave_time() < (g_ui.wash_quick ? wave::WASH_QUICK_LENGTH : wave::WASH_LENGTH);
+    default:
+        return false;
+    }
+}
+
 static bool intro_running()
 {
-    return g_ui.intro && (g_ui.reveal_pending || revealing());
+    return g_ui.surge_pending || (g_ui.wave == Ui::Wave::SURGE && wave_running());
+}
+
+static void start_surge(const RECT &client)
+{
+    g_ui.surge_pending = false;
+    if (!g_ui.motion) {
+        return;
+    }
+    // Drawn before the clock starts, so the work doesn't cost the first frames.
+    wave::build_surge(g_ui.surge, client.right, client.bottom);
+    g_ui.wave = Ui::Wave::SURGE;
+    g_ui.wave_start = win32::performance_counter();
+}
+
+// Leaving Settings. Twice within a few seconds and it's the quick, faint
+// version: someone flicking back and forth shouldn't have to watch it again.
+static void start_wash(int width, int height)
+{
+    g_ui.wave = Ui::Wave::NONE;
+    if (!g_ui.motion) {
+        return;
+    }
+    if (g_ui.wash.for_width != width || g_ui.wash.for_height != height) {
+        wave::build_wash(g_ui.wash, width, height);
+    }
+    auto now = win32::performance_counter();
+    g_ui.wash_quick = g_ui.last_wash != 0 && static_cast<double>(now - g_ui.last_wash) / win32::performance_counter_frequency() < 4.0;
+    g_ui.last_wash = now;
+    g_ui.wave = Ui::Wave::WASH;
+    g_ui.wave_start = now;
 }
 
 // A part of the window that fades and rises in as one piece. Coordinates are
@@ -726,22 +738,19 @@ struct Band
     double delay;
 };
 
-constexpr auto REVEAL_INTRO = 0.52;
 constexpr auto REVEAL_SWITCH = 0.30;
 
 static std::vector<Band> reveal_bands();
 
-static void start_reveal(bool intro)
+static void start_reveal()
 {
     if (!g_ui.motion) {
         g_ui.reveal_start = 0;
-        g_ui.reveal_pending = false;
         return;
     }
-    g_ui.intro = intro;
     g_ui.reveal_start = win32::performance_counter();
     auto bands = reveal_bands();
-    g_ui.reveal_length = bands.back().delay + (intro ? REVEAL_INTRO : REVEAL_SWITCH);
+    g_ui.reveal_length = bands.back().delay + REVEAL_SWITCH;
 }
 
 static void section(Gdiplus::Graphics &g, HDC dc, int x, int y, const wchar_t *title, int width = COLUMN)
@@ -898,35 +907,25 @@ static void paint_header(Gdiplus::Graphics &g, HDC dc)
 {
     const auto width = expanded_view() ? WIDTH : HOME_WIDTH;
 
-    // On startup the arrow winds round into place, the one flourish the app
-    // allows itself. The rest of the time it is an ordinary icon.
-    auto spin = intro_running() ? ui::progress(reveal_time(), 0.05, 0.75) : 1.0;
-    if (spin < 1.0 && !g_ui.icon_pixels.empty()) {
-        auto size = g_ui.icon_size;
-        Gdiplus::Bitmap image(size, size, size * 4, PixelFormat32bppARGB, reinterpret_cast<BYTE *>(g_ui.icon_pixels.data()));
-        auto turn = ui::ease_out_back(spin);
-        auto scale = 0.72 + 0.28 * ui::ease_out_cubic(spin);
-
-        auto state = g.Save();
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-        g.TranslateTransform(static_cast<Gdiplus::REAL>(S(MARGIN) + S(32) / 2.0), static_cast<Gdiplus::REAL>(S(16) + S(32) / 2.0));
-        g.RotateTransform(static_cast<Gdiplus::REAL>(-200.0 * (1.0 - turn)));
-        g.ScaleTransform(static_cast<Gdiplus::REAL>(scale), static_cast<Gdiplus::REAL>(scale));
-
-        Gdiplus::ColorMatrix fade = {{
-            {1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0},
-            {0, 0, 0, static_cast<Gdiplus::REAL>(ui::ease_out_cubic(std::min(1.0, spin * 2.5))), 0},
-            {0, 0, 0, 0, 1}
-        }};
-        Gdiplus::ImageAttributes attributes;
-        attributes.SetColorMatrix(&fade);
-        auto half = S(32) / 2;
-        g.DrawImage(&image, Gdiplus::Rect(-half, -half, S(32), S(32)), 0, 0, size, size, Gdiplus::UnitPixel, &attributes);
-        g.Restore(state);
-    } else {
-        DrawIconEx(dc, S(MARGIN), S(16), g_ui.icon, S(32), S(32), 0, nullptr, DI_NORMAL);
+    // On startup the icon surfaces once the surge has passed over it: it
+    // rises out of the water as the crest moves on, with a little overshoot.
+    auto icon = 1.0;
+    if (g_ui.wave == Ui::Wave::SURGE && wave_running() && g_ui.surge.bitmap != nullptr) {
+        auto passed = wave::surge_passes(g_ui.surge, S(MARGIN + 16));
+        icon = ui::progress(wave_time(), passed + 0.04, 0.5);
     }
+    if (icon >= 1.0) {
+        wave::draw_icon(g, S(MARGIN), S(16), S(32));
+    } else if (icon > 0.0) {
+        auto state = g.Save();
+        auto grow = 0.35 + 0.65 * ui::ease_out_back(icon);
+        g.TranslateTransform(static_cast<Gdiplus::REAL>(S(MARGIN + 16)), static_cast<Gdiplus::REAL>(S(32) + S(6) * (1.0 - ui::ease_out_cubic(icon))));
+        g.RotateTransform(static_cast<Gdiplus::REAL>(-40.0 * (1.0 - ui::ease_out_cubic(icon))));
+        g.ScaleTransform(static_cast<Gdiplus::REAL>(grow), static_cast<Gdiplus::REAL>(grow));
+        wave::draw_icon(g, -S(16), -S(16), S(32));
+        g.Restore(state);
+    }
+
     text(dc, rc(MARGIN + 42, 13, 230, 36), g_ui.settings_open ? L"SETTINGS" : g_ui.title.c_str(), ui::AMBER, g_ui.font_logo);
 
     // Size each button to the longer of its two labels so it doesn't jump when the label changes.
@@ -1440,24 +1439,15 @@ static void paint(HDC dc, const RECT &client)
 
 static std::vector<Band> reveal_bands()
 {
-    if (g_ui.settings_open) {
-        // Header, then the left column, then the right column top to bottom.
-        constexpr auto SPLIT = RIGHT - 12;
-        return {
-            {0, 0, WIDTH, 64, 0.00},
-            {0, 64, SPLIT, HEIGHT, 0.05},
-            {SPLIT, 64, WIDTH, 210, 0.09},
-            {SPLIT, 210, WIDTH, 397, 0.13},
-            {SPLIT, 397, WIDTH, HEIGHT, 0.17},
-        };
-    }
-    // Full width and open at the bottom: on first launch the home page is shown
-    // in the larger window behind the warning. Bands are clipped to the window.
+    // Opening Settings: the header, then the left column, then the right
+    // column top to bottom.
+    constexpr auto SPLIT = RIGHT - 12;
     return {
-        {0, 0, WIDTH, 56, 0.00},
-        {0, 56, WIDTH, 98, 0.10},
-        {0, 98, WIDTH, 166, 0.17},
-        {0, 166, WIDTH, HEIGHT, 0.24},
+        {0, 0, WIDTH, 64, 0.00},
+        {0, 64, SPLIT, HEIGHT, 0.05},
+        {SPLIT, 64, WIDTH, 210, 0.09},
+        {SPLIT, 210, WIDTH, 397, 0.13},
+        {SPLIT, 397, WIDTH, HEIGHT, 0.17},
     };
 }
 
@@ -1506,10 +1496,11 @@ struct LayerDC
     }
 };
 
+static void reveal(HDC screen, HDC frame, const RECT &client);
+
 // Paints a full frame into `frame`, then layers on whatever is mid-animation:
-// the overlay panel fading in over the page, and the reveal, where each band
-// of the page fades and rises into place a moment after the one before it.
-// The finished picture is left in `frame`.
+// the overlay panel fading in over the page, the reveal when Settings opens,
+// and the waves. The finished picture is left in `frame`.
 static void compose(HDC screen, HDC frame, const RECT &client)
 {
     if (g_ui.motion && g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) {
@@ -1553,16 +1544,34 @@ static void compose(HDC screen, HDC frame, const RECT &client)
         BitBlt(frame, 0, 0, client.right, client.bottom, out.dc, 0, 0, SRCCOPY);
     }
 
-    if (!revealing()) {
-        return;
+    if (revealing()) {
+        reveal(screen, frame, client);
     }
 
+    // The waves go over everything, last.
+    if (wave_running()) {
+        if (g_ui.wave == Ui::Wave::SURGE) {
+            if (g_ui.surge.for_width != client.right || g_ui.surge.for_height != client.bottom) {
+                wave::build_surge(g_ui.surge, client.right, client.bottom);
+            }
+            wave::draw_surge(frame, g_ui.surge, wave_time(), [&](HDC dc) {
+                paint_background(dc, client, client);
+            });
+        } else if (g_ui.wave == Ui::Wave::WASH && g_ui.wash.for_width == client.right && g_ui.wash.for_height == client.bottom) {
+            wave::draw_wash(frame, g_ui.wash, wave_time(), g_ui.wash_quick);
+        }
+    }
+}
+
+// Each band of the page fades and rises into place a moment after the one before it.
+static void reveal(HDC screen, HDC frame, const RECT &client)
+{
     LayerDC out(screen, 1, client);
     paint_background(out.dc, client, client);
 
     auto time = reveal_time();
-    auto length = g_ui.intro ? REVEAL_INTRO : REVEAL_SWITCH;
-    auto rise = g_ui.intro ? 12.0 : 6.0;
+    auto length = REVEAL_SWITCH;
+    auto rise = 6.0;
     for (auto &band : reveal_bands()) {
         auto p = ui::progress(time, band.delay, length);
         if (p <= 0.0) {
@@ -1935,7 +1944,15 @@ static void click(int id, int index)
         finish_edit(true);
         g_ui.settings_open = !g_ui.settings_open;
         resize_view();
-        start_reveal(false);
+        if (g_ui.settings_open) {
+            // Cuts short a wash still running from the last exit.
+            g_ui.wave = Ui::Wave::NONE;
+            start_reveal();
+        } else {
+            RECT client;
+            GetClientRect(g_ui.hwnd, &client);
+            start_wash(client.right, client.bottom);
+        }
         break;
     case ID_SPEED_CHIP:
         g_engine.set_current(index);
@@ -2191,13 +2208,19 @@ static void animate(double dt)
     std::erase_if(g_ui.fades, [](const Ui::Fade &fade) {
         return static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency() > REVEAL_SWITCH;
     });
+
+    // The surge is a large picture; let it go once it has passed.
+    if (g_ui.wave == Ui::Wave::SURGE && !wave_running()) {
+        g_ui.wave = Ui::Wave::NONE;
+        wave::release(g_ui.surge);
+    }
 }
 
 static bool animating()
 {
     int count = g_state.yawspeeds.size();
     double current = std::clamp(g_engine.current(), 0, count - 1);
-    return intro_running() || revealing() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
+    return intro_running() || revealing() || wave_running() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
         || g_ui.status_fade < 1.0 || !g_ui.fades.empty()
         || (g_ui.tip_anim > 0.0 && g_ui.tip_anim < 1.0)
         || (g_ui.ring_alpha > 0.0 && g_ui.ring_alpha < 1.0)
@@ -2274,11 +2297,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     g_ui.buffer_size = {client.right, client.bottom};
                 }
 
-                // The intro's clock starts on the first frame actually drawn,
-                // not at launch, so start-up time doesn't eat into it.
-                if (g_ui.reveal_pending) {
-                    g_ui.reveal_pending = false;
-                    start_reveal(true);
+                auto first = g_ui.surge_pending;
+                if (first) {
+                    start_surge(client);
                 }
 
                 auto memory = CreateCompatibleDC(dc);
@@ -2287,6 +2308,13 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
                 SelectObject(memory, prev);
                 DeleteDC(memory);
+
+                // The window's first paint is slow while everything warms up,
+                // so the surge's clock starts once that frame is on screen
+                // rather than losing its opening to it.
+                if (first) {
+                    g_ui.wave_start = win32::performance_counter();
+                }
             }
 
             EndPaint(hwnd, &ps);
@@ -2602,8 +2630,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     g_engine.start();
 
     read_motion_setting();
-    g_ui.reveal_pending = g_ui.motion;
-    g_ui.intro = g_ui.motion;
+    g_ui.surge_pending = g_ui.motion;
     g_ui.enable_anim = g_state.enabled;
     g_ui.auto_sync_anim = g_state.auto_sync;
     g_ui.game_only_anim = g_state.game_only;
