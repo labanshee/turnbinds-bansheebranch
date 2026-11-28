@@ -33,3 +33,5 @@ target_link_options(turnbinds PRIVATE
 )
 
 install(TARGETS turnbinds RUNTIME DESTINATION .)
+
+add_subdirectory(gui)
