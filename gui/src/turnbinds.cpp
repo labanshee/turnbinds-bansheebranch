@@ -195,7 +195,9 @@ static Engine g_engine;
 
 // The layout is written for a 96 DPI window of this size and scaled from there.
 constexpr auto WIDTH = 980;
-constexpr auto HEIGHT = 596;
+constexpr auto HEIGHT = 582;
+constexpr auto HOME_WIDTH = 664;
+constexpr auto HOME_HEIGHT = 206;
 constexpr auto MARGIN = 20;
 constexpr auto COLUMN = 458;
 constexpr auto RIGHT = WIDTH - MARGIN - COLUMN;
@@ -218,6 +220,7 @@ enum
     ID_GAME_REMOVE,
     ID_GAME_ADD,
     ID_ENABLE,
+    ID_SETTINGS,
     ID_OVERLAY,
     ID_OVERLAY_PANEL,
     ID_OVERLAY_CLOSE,
@@ -291,7 +294,6 @@ struct Ui
 
     double scale = 1.0;
     HFONT font_logo;
-    HFONT font_big;
     HFONT font_heading;
     HFONT font_button;
     HFONT font_caps;
@@ -313,16 +315,12 @@ struct Ui
 
     double hover[ID_COUNT][MAX_INDEX];
     double press[ID_COUNT][MAX_INDEX];
-    double speed_anim[MAX_SPEEDS];
     double enable_anim;
     double auto_sync_anim;
     double game_only_anim;
     double overlay_anim;
-    double pulse;
-    double time;
-    double dial_angle;
-    double shown_speed;
 
+    bool settings_open;
     Overlay overlay;
     Overlay overlay_drawn;
     std::vector<game::OpenWindow> open_windows;
@@ -355,7 +353,6 @@ static void create_scaled_resources()
         font = CreateFontW(-S(size), 0, 0, 0, weight, false, false, false, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     };
     create(g_ui.font_logo, 26, FW_BLACK);
-    create(g_ui.font_big, 28, FW_SEMIBOLD);
     create(g_ui.font_heading, 18, FW_SEMIBOLD);
     create(g_ui.font_button, 14, FW_SEMIBOLD);
     create(g_ui.font_caps, 11, FW_SEMIBOLD);
@@ -440,11 +437,11 @@ static double press(int id, int index = 0)
     return g_ui.press[id][index];
 }
 
-static void section(Gdiplus::Graphics &g, HDC dc, int x, int y, const wchar_t *title)
+static void section(Gdiplus::Graphics &g, HDC dc, int x, int y, const wchar_t *title, int width = COLUMN)
 {
     ui::fill(g, rc(x, y + 3, 3, 13), ui::AMBER);
-    text(dc, rc(x + 12, y, COLUMN - 12, 18), title, ui::DIM, g_ui.font_caps, DT_LEFT, S(1));
-    ui::fill(g, rc(x, y + 21, COLUMN, 1), ui::BORDER, 0.55);
+    text(dc, rc(x + 12, y, width - 12, 18), title, ui::DIM, g_ui.font_caps, DT_LEFT, S(1));
+    ui::fill(g, rc(x, y + 21, width, 1), ui::BORDER, 0.55);
 }
 
 static void slider(Gdiplus::Graphics &g, int slot, const RECT &r)
@@ -516,128 +513,99 @@ static void button(Gdiplus::Graphics &g, HDC dc, int id, int index, const RECT &
 
 static const wchar_t *status_label(COLORREF &color)
 {
-    if (!g_state.enabled) {
-        color = ui::FAINT;
-        return L"OFF";
-    }
     if (!g_state.warning_seen) {
         color = ui::AMBER;
-        return L"READ THE WARNING";
+        return L"Please read the warning";
     }
     if (g_state.old_instance) {
         color = ui::RED;
-        return L"OLD VERSION OPEN";
+        return L"Close the older Turnbinds window";
     }
     if (g_ui.capturing != -1) {
         color = ui::BLUE;
-        return L"WAITING FOR A KEY";
+        return L"Waiting for a bind";
     }
 
     switch (g_engine.status()) {
     case EngineStatus::WAITING_FOR_GAME:
         color = ui::BLUE;
-        return L"WAITING FOR GAME";
+        return L"Waiting for a selected game";
     case EngineStatus::ACTIVE:
         color = ui::AMBER;
-        return L"ACTIVE";
-    default:
+        return g_engine.turning() ? L"Turning" : L"Ready";
+    case EngineStatus::CURSOR_VISIBLE:
         color = ui::BLUE;
-        return L"READY";
+        return L"Paused · cursor visible";
+    default:
+        color = ui::FAINT;
+        return L"Paused";
     }
+}
+
+static bool expanded_view()
+{
+    return g_ui.settings_open || g_ui.overlay != Overlay::NONE;
 }
 
 static void paint_header(Gdiplus::Graphics &g, HDC dc)
 {
-    DrawIconEx(dc, S(MARGIN), S(18), g_ui.icon, S(32), S(32), 0, nullptr, DI_NORMAL);
-    text(dc, rc(MARGIN + 44, 10, 320, 36), g_ui.title.c_str(), ui::AMBER, g_ui.font_logo, DT_LEFT, S(2));
-    text(dc, rc(MARGIN + 45, 44, 420, 14), L"EXTERNAL TURN BINDS FOR SOURCE GAMES", ui::FAINT, g_ui.font_caps, DT_LEFT, S(2));
+    const auto width = expanded_view() ? WIDTH : HOME_WIDTH;
+    DrawIconEx(dc, S(MARGIN), S(16), g_ui.icon, S(32), S(32), 0, nullptr, DI_NORMAL);
+    text(dc, rc(MARGIN + 42, 13, 230, 36), g_ui.settings_open ? L"Settings" : g_ui.title.c_str(), ui::AMBER, g_ui.font_logo);
 
-    COLORREF color;
-    auto label = status_label(color);
-    auto chip = rc(548, 18, 192, 32);
-    ui::chamfer(g, chip, S(6), ui::PANEL, ui::BORDER);
-    ui::disc(g, chip.left + S(16), (chip.top + chip.bottom) / 2, S(4), color, 0.55 + 0.45 * g_ui.pulse);
-    text(dc, {chip.left + S(30), chip.top, chip.right - S(8), chip.bottom}, label, color, g_ui.font_caps, DT_LEFT, S(1));
-
-    // Pulses until the warning has been read once.
-    auto warning = rc(752, 18, 208, 32);
-    auto hot = hover(ID_WARNING);
-    auto unread = g_state.warning_seen ? 0.0 : g_ui.pulse;
-    ui::chamfer(g, warning, S(6), ui::mix(ui::mix(ui::PANEL, ui::RED, 0.16 + 0.24 * unread), ui::PANEL_HOT, hot * 0.5), ui::mix(ui::RED, ui::AMBER, hot));
-    ui::warning_sign(g, warning.left + S(12), warning.top + S(8), S(16), ui::AMBER, ui::BG);
-    text(dc, {warning.left + S(36), warning.top, warning.right - S(8), warning.bottom}, L"ANTI-CHEAT WARNING", ui::AMBER, g_ui.font_caps, DT_LEFT, S(1));
-    hit(ID_WARNING, 0, warning);
+    button(g, dc, ID_SETTINGS, 0, rc(width - MARGIN - 88, 18, 88, 30), g_ui.settings_open ? L"Back" : L"Settings");
+    button(g, dc, ID_WARNING, 0, rc(width - MARGIN - 206, 18, 110, 30),
+           g_state.warning_seen ? L"Anti-cheat info" : L"Read warning");
 }
 
-// Spins at the turn speed that is currently selected.
-static void dial(Gdiplus::Graphics &g, HDC dc, int x, int y, int radius, double speed, bool live)
+static void paint_status(Gdiplus::Graphics &g, HDC dc, int x, int y, bool show_filter)
 {
-    ui::ring(g, x, y, radius, S(2), ui::BORDER);
+    auto r = rc(x, y + 2, 46, 24);
+    toggle(g, ID_ENABLE, r, g_ui.enable_anim);
+    hit(ID_ENABLE, 0, rc(x, y, 106, 28));
+    text(dc, rc(x + 55, y, 49, 28), g_state.enabled ? L"On" : L"Off", ui::TEXT, g_ui.font_button);
 
-    for (int i = 0; i < 24; ++i) {
-        auto angle = i * 15.0 * 3.14159265358979 / 180.0;
-        auto major = (i % 6 == 0);
-        auto from = radius - S(9);
-        auto to = radius - S(4);
-        ui::line(g, x + std::cos(angle) * from, y + std::sin(angle) * from, x + std::cos(angle) * to, y + std::sin(angle) * to, major ? S(2) : S(1), major ? ui::DIM : ui::FAINT, major ? 0.9 : 0.5);
+    if (g_state.enabled) {
+        COLORREF color;
+        const auto label = status_label(color);
+        ui::disc(g, S(x + 113), S(y + 14), S(3), color);
+        text(dc, rc(x + 125, y, 285, 28), label, color, g_ui.font_body);
     }
 
-    auto color = live ? ui::AMBER : ui::BLUE;
-    ui::arc(g, x, y, radius - S(6), S(4), g_ui.dial_angle - 50.0, 50.0, color, 0.25);
-    ui::arc(g, x, y, radius - S(6), S(4), g_ui.dial_angle, 55.0, color, live ? 1.0 : 0.6);
-
-    ui::disc(g, x, y, radius - S(14), ui::BG_TOP);
-    text(dc, {x - radius, y - S(23), x + radius, y + S(9)}, number(g_ui.shown_speed, std::abs(g_ui.shown_speed - speed) < 0.05 ? 1 : 0).c_str(), live ? ui::AMBER : ui::TEXT, g_ui.font_big, DT_CENTER);
-    text(dc, {x - radius, y + S(9), x + radius, y + S(23)}, L"DEG / SEC", ui::FAINT, g_ui.font_caps, DT_CENTER, S(1));
+    if (show_filter && g_state.enabled && !g_state.game_only) {
+        text(dc, rc(x + 414, y, 210, 28), L"Game filter off", ui::DIM, g_ui.font_small, DT_RIGHT);
+    }
 }
 
-static void paint_live(Gdiplus::Graphics &g, HDC dc)
+static void paint_presets(Gdiplus::Graphics &g, HDC dc)
 {
-    ui::chamfer(g, rc(MARGIN, 80, COLUMN, 124), S(10), ui::PANEL, ui::BORDER);
+    const int count = g_state.yawspeeds.size();
+    const auto current = std::clamp(g_engine.current(), 0, count - 1);
+    const auto gap = 6;
+    const auto chip = (HOME_WIDTH - 2 * MARGIN - gap * (count - 1)) / count;
+    section(g, dc, MARGIN, 103, L"TURN SPEED", HOME_WIDTH - 2 * MARGIN);
 
-    int count = g_state.yawspeeds.size();
-    auto current = std::clamp(g_engine.current(), 0, count - 1);
-    auto speed = g_state.yawspeeds[current];
-
-    dial(g, dc, S(MARGIN + 66), S(142), S(48), speed, g_engine.status() == EngineStatus::ACTIVE);
-
-    auto x = MARGIN + 134;
-    auto w = COLUMN - 144;
-    text(dc, rc(x, 90, w, 14), L"CURRENT TURN SPEED", ui::FAINT, g_ui.font_caps, DT_LEFT, S(1));
-    text(dc, rc(x, 106, w, 22), format(L"SPEED %d OF %d", current + 1, count).c_str(), ui::AMBER, g_ui.font_button, DT_LEFT, S(1));
-    text(dc, rc(x, 129, w, 18), format(L"%.2f seconds for a full 360°", 360.0 / speed).c_str(), ui::TEXT, g_ui.font_body);
-    text(dc, rc(x, 147, w, 16), format(L"about the same as a %.0f cm/s mouse swipe", speed / g_state.degrees_per_cm()).c_str(), ui::FAINT, g_ui.font_small);
-
-    // One chip per speed, click to select.
-    auto gap = 4;
-    auto chip = std::min(76, (w - gap * (count - 1)) / count);
     for (int i = 0; i < count; ++i) {
-        auto r = rc(x + i * (chip + gap), 172, chip, 24);
-        auto selected = g_ui.speed_anim[i];
-        auto hot = hover(ID_SPEED_CHIP, i);
-        ui::chamfer(g, r, S(5), ui::mix(ui::mix(ui::PANEL_HOT, ui::BORDER, hot * 0.6), ui::AMBER_DARK, selected), ui::mix(ui::BORDER, ui::AMBER, std::max(selected, hot)));
-        text(dc, r, number(g_state.yawspeeds[i], 2).c_str(), ui::mix(ui::DIM, ui::BG, selected), g_ui.font_value, DT_CENTER);
+        auto r = rc(MARGIN + i * (chip + gap), 131, chip, 32);
+        const auto selected = (i == current);
+        const auto hot = hover(ID_SPEED_CHIP, i);
+        ui::chamfer(g, r, S(5), selected ? ui::AMBER_DARK : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), selected ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot));
+        const auto speed = number(g_state.yawspeeds[i], 2);
+        const auto label = (selected ? L"✓ " : L"") + speed + L"°/s";
+        text(dc, r, label.c_str(), selected ? ui::BG : ui::TEXT, g_ui.font_button, DT_CENTER);
         hit(ID_SPEED_CHIP, i, r);
     }
-}
 
-static void step_button(Gdiplus::Graphics &g, int id, const RECT &r, bool plus, bool enabled)
-{
-    auto hot = enabled ? hover(id) : 0.0;
-    ui::chamfer(g, r, S(4), ui::mix(ui::PANEL, ui::PANEL_HOT, hot), ui::mix(ui::BORDER, ui::AMBER, hot * 0.8), enabled ? 1.0 : 0.5);
-
-    auto x = (r.left + r.right) / 2.0;
-    auto y = (r.top + r.bottom) / 2.0;
-    auto d = S(4);
-    auto color = enabled ? ui::mix(ui::DIM, ui::TEXT, hot) : ui::FAINT;
-    ui::line(g, x - d, y, x + d, y, S(2), color, enabled ? 1.0 : 0.5);
-    if (plus) {
-        ui::line(g, x, y - d, x, y + d, S(2), color, enabled ? 1.0 : 0.5);
+    wchar_t cycle[64] = L"Not set";
+    wchar_t slow[64] = L"Not set";
+    if (!win32::get_vk_string(g_state.binds[std::to_underlying(Bind::CYCLE)], cycle, std::size(cycle))) {
+        std::wcscpy(cycle, L"Not set");
     }
-
-    if (enabled) {
-        hit(id, 0, r);
+    if (!win32::get_vk_string(g_state.binds[std::to_underlying(Bind::SPEED)], slow, std::size(slow))) {
+        std::wcscpy(slow, L"Not set");
     }
+    text(dc, rc(MARGIN, 169, 280, 24), format(L"Cycle: %ls", cycle).c_str(), ui::DIM, g_ui.font_small);
+    text(dc, rc(MARGIN + 284, 169, 340, 24), format(L"Slow to %ls%%: %ls", number(g_state.anglespeedkey * 100.0, 1).c_str(), slow).c_str(), ui::DIM, g_ui.font_small, DT_RIGHT);
 }
 
 static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
@@ -645,14 +613,12 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
     int count = g_state.yawspeeds.size();
     auto current = std::clamp(g_engine.current(), 0, count - 1);
 
-    section(g, dc, MARGIN, 216, L"TURN SPEEDS");
-    text(dc, rc(MARGIN + 150, 216, COLUMN - 150 - 62, 18), L"ADD OR REMOVE A SPEED", ui::FAINT, g_ui.font_caps, DT_RIGHT, S(1));
-    step_button(g, ID_SPEED_REMOVE, rc(MARGIN + COLUMN - 54, 213, 24, 22), false, count > 1);
-    step_button(g, ID_SPEED_ADD, rc(MARGIN + COLUMN - 24, 213, 24, 22), true, count < MAX_SPEEDS);
-    text(dc, rc(MARGIN, 242, COLUMN, 16), L"How fast you spin while a turn key is held. Switch between them in game.", ui::FAINT, g_ui.font_small);
+    section(g, dc, MARGIN, 80, L"TURN SPEEDS");
+    button(g, dc, ID_SPEED_REMOVE, 0, rc(MARGIN + COLUMN - 192, 76, 110, 25), L"Remove last", count > 1);
+    button(g, dc, ID_SPEED_ADD, 0, rc(MARGIN + COLUMN - 76, 76, 76, 25), L"Add speed", count < MAX_SPEEDS);
 
     for (int i = 0; i < count; ++i) {
-        auto y = 264 + i * 36;
+        auto y = 113 + i * 36;
         auto selected = (i == current);
         text(dc, rc(MARGIN, y, 64, 28), format(L"SPEED %d", i + 1).c_str(), selected ? ui::AMBER : ui::DIM, g_ui.font_caps, DT_LEFT, S(1));
         slider(g, i, rc(MARGIN + 70, y + 5, 196, 18));
@@ -660,14 +626,11 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
         text(dc, rc(MARGIN + 347, y, 24, 28), L"°/s", ui::FAINT, g_ui.font_small);
         text(dc, rc(MARGIN + 366, y, COLUMN - 366, 28), format(L"%.2f s / 360°", 360.0 / g_state.yawspeeds[i]).c_str(), selected ? ui::TEXT : ui::FAINT, g_ui.font_small, DT_RIGHT);
     }
-
-    text(dc, rc(MARGIN, 268 + count * 36, COLUMN, 16), L"For an exact value, click a number and type it, or scroll over a slider.", ui::FAINT, g_ui.font_small);
 }
 
 static void paint_controls(Gdiplus::Graphics &g, HDC dc)
 {
     section(g, dc, RIGHT, 80, L"CONTROLS");
-    text(dc, rc(RIGHT + 96, 80, COLUMN - 96, 18), L"Click a button, then press a key or mouse button", ui::FAINT, g_ui.font_small, DT_RIGHT);
 
     for (int i = 0; i < std::to_underlying(Bind::COUNT); ++i) {
         auto x = RIGHT + (i % 2) * 237;
@@ -680,8 +643,8 @@ static void paint_controls(Gdiplus::Graphics &g, HDC dc)
         ui::chamfer(g, r, S(6), capturing ? ui::FIELD : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), capturing ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot * 0.8));
 
         if (capturing) {
-            text(dc, ui::inset(r, S(12), 0), L"press a key…", ui::AMBER, g_ui.font_body);
-            text(dc, ui::inset(r, S(12), 0), L"Esc cancels", ui::FAINT, g_ui.font_small, DT_RIGHT);
+            text(dc, {r.left + S(10), r.top, r.right - S(80), r.bottom}, L"Press a key or button", ui::AMBER, g_ui.font_small);
+            text(dc, {r.right - S(76), r.top, r.right - S(10), r.bottom}, L"Esc cancels", ui::DIM, g_ui.font_small, DT_RIGHT);
         } else {
             wchar_t name[64];
             if (!win32::get_vk_string(g_state.binds[i], name, std::size(name))) {
@@ -695,15 +658,15 @@ static void paint_controls(Gdiplus::Graphics &g, HDC dc)
 
 static void paint_mouse(Gdiplus::Graphics &g, HDC dc)
 {
-    section(g, dc, RIGHT, 216, L"MOUSE");
+    section(g, dc, RIGHT, 216, L"CALIBRATION");
 
     toggle(g, ID_AUTO_SYNC, rc(RIGHT, 243, 42, 22), g_ui.auto_sync_anim);
-    text(dc, rc(RIGHT + 54, 242, 252, 24), L"Match my CS2 settings automatically", ui::TEXT, g_ui.font_body);
+    text(dc, rc(RIGHT + 54, 242, 252, 24), L"Match CS2 settings", ui::TEXT, g_ui.font_body);
     hit(ID_AUTO_SYNC, 0, rc(RIGHT, 242, 306, 24));
     if (g_state.detected.sensitivity) {
         text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), format(L"CS2 sensitivity: %ls", number(*g_state.detected.sensitivity, 4).c_str()).c_str(), ui::GREEN, g_ui.font_small, DT_RIGHT);
     } else {
-        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), L"CS2 settings not found", ui::FAINT, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), L"CS2 settings not found", g_state.auto_sync ? ui::AMBER : ui::FAINT, g_ui.font_small, DT_RIGHT);
     }
 
     struct
@@ -732,7 +695,7 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
     section(g, dc, RIGHT, 402, L"GAMES");
 
     toggle(g, ID_GAME_ONLY, rc(RIGHT, 429, 42, 22), g_ui.game_only_anim);
-    text(dc, rc(RIGHT + 54, 428, COLUMN - 54, 24), L"Only turn while one of these games is in front", ui::TEXT, g_ui.font_body);
+    text(dc, rc(RIGHT + 54, 428, COLUMN - 54, 24), L"Turn only in selected games", ui::TEXT, g_ui.font_body);
     hit(ID_GAME_ONLY, 0, rc(RIGHT, 428, COLUMN, 24));
 
     // Chips flow left to right and wrap onto a second line when needed.
@@ -753,7 +716,7 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
     auto used = g_ui.game_only_anim;
     for (int i = 0; i < g_state.games.size(); ++i) {
         auto name = game::display_name(g_state.games[i]);
-        auto r = place(text_width(dc, name, g_ui.font_small) + S(40));
+        auto r = place(std::min(text_width(dc, name, g_ui.font_small) + S(40), S(COLUMN / 2 - 4)));
         auto hot = hover(ID_GAME_REMOVE, i);
         ui::chamfer(g, r, S(5), ui::PANEL, ui::mix(ui::BORDER, ui::RED, hot), 0.5 + 0.5 * used);
         text(dc, {r.left + S(10), r.top, r.right - S(26), r.bottom}, name, ui::mix(ui::FAINT, ui::TEXT, used), g_ui.font_small);
@@ -768,27 +731,9 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
     }
 
     if (g_state.games.size() < MAX_GAMES) {
-        auto label = L"+  ADD A GAME";
+        auto label = L"Add game";
         int w = text_width(dc, label, g_ui.font_caps) + S(1) * std::wcslen(label) + S(24);
         button(g, dc, ID_GAME_ADD, 0, place(w), label);
-    }
-}
-
-static void paint_enable(Gdiplus::Graphics &g, HDC dc)
-{
-    auto r = rc(MARGIN, 526, WIDTH - 2 * MARGIN, 42);
-    auto on = g_ui.enable_anim;
-    auto hot = hover(ID_ENABLE);
-
-    ui::chamfer(g, r, S(8), ui::mix(ui::mix(ui::PANEL, ui::PANEL_HOT, hot), ui::AMBER, on * (0.92 - 0.1 * press(ID_ENABLE))), ui::mix(ui::BORDER, ui::AMBER, std::max(on, hot)));
-    text(dc, r, g_state.enabled ? L"TURN BINDS ARE ON  —  CLICK TO SWITCH OFF" : L"TURN BINDS ARE OFF  —  CLICK TO SWITCH ON", ui::mix(ui::DIM, ui::BG, on), g_ui.font_button, DT_CENTER, S(2));
-    hit(ID_ENABLE, 0, r);
-
-    auto footer = rc(MARGIN, 574, WIDTH - 2 * MARGIN, 16);
-    if (g_state.old_instance) {
-        text(dc, footer, L"Close the old turnbinds window first. Two copies running at once would double your turn speed.", ui::RED, g_ui.font_small, DT_CENTER);
-    } else {
-        text(dc, footer, format(L"Settings save by themselves  ·  %ls %ls  ·  %ls", g_ui.version_info->title, g_ui.version_info->version, g_ui.version_info->copyright).c_str(), ui::FAINT, g_ui.font_small, DT_CENTER);
     }
 }
 
@@ -923,12 +868,16 @@ static void paint(HDC dc, const RECT &client)
     g.FillRectangle(&background, 0, 0, static_cast<INT>(client.right), static_cast<INT>(client.bottom));
 
     paint_header(g, dc);
-    paint_live(g, dc);
-    paint_speeds(g, dc);
-    paint_controls(g, dc);
-    paint_mouse(g, dc);
-    paint_games(g, dc);
-    paint_enable(g, dc);
+    if (g_ui.settings_open) {
+        paint_status(g, dc, 298, 19, false);
+        paint_speeds(g, dc);
+        paint_controls(g, dc);
+        paint_mouse(g, dc);
+        paint_games(g, dc);
+    } else {
+        paint_status(g, dc, MARGIN, 60, true);
+        paint_presets(g, dc);
+    }
 
     if (g_ui.overlay_anim > 0.0) {
         g_ui.interactive = (g_ui.overlay != Overlay::NONE);
@@ -1201,15 +1150,36 @@ static void nudge(int slot, int steps)
     g_state.on_changed();
 }
 
+static void fit_window(HWND hwnd, UINT dpi, const POINT *position);
+
+static void resize_view()
+{
+    RECT window;
+    GetWindowRect(g_ui.hwnd, &window);
+    POINT position = {window.left, window.top};
+    g_ui.hits.clear();
+    g_ui.hot_id = ID_NONE;
+    fit_window(g_ui.hwnd, GetDpiForWindow(g_ui.hwnd), &position);
+    InvalidateRect(g_ui.hwnd, nullptr, false);
+}
+
 static void open_overlay(Overlay overlay)
 {
+    auto was_expanded = expanded_view();
     g_ui.overlay = overlay;
     g_ui.overlay_drawn = overlay;
+    if (!was_expanded) {
+        resize_view();
+    }
 }
 
 static void close_overlay()
 {
     g_ui.overlay = Overlay::NONE;
+    if (!expanded_view()) {
+        g_ui.overlay_anim = 0.0;
+        resize_view();
+    }
 }
 
 static void refresh_open_windows()
@@ -1228,6 +1198,11 @@ static void click(int id, int index)
     switch (id) {
     case ID_WARNING:
         open_overlay(Overlay::WARNING);
+        break;
+    case ID_SETTINGS:
+        finish_edit(true);
+        g_ui.settings_open = !g_ui.settings_open;
+        resize_view();
         break;
     case ID_SPEED_CHIP:
         g_engine.set_current(index);
@@ -1339,21 +1314,10 @@ static void animate(double dt)
         }
     }
 
-    int count = g_state.yawspeeds.size();
-    auto current = std::clamp(g_engine.current(), 0, count - 1);
-    for (int i = 0; i < MAX_SPEEDS; ++i) {
-        ui::ease(g_ui.speed_anim[i], (i == current) ? 1.0 : 0.0, dt, 12.0);
-    }
     ui::ease(g_ui.enable_anim, g_state.enabled ? 1.0 : 0.0, dt, 12.0);
     ui::ease(g_ui.auto_sync_anim, g_state.auto_sync ? 1.0 : 0.0, dt, 16.0);
     ui::ease(g_ui.game_only_anim, g_state.game_only ? 1.0 : 0.0, dt, 16.0);
     ui::ease(g_ui.overlay_anim, g_ui.overlay != Overlay::NONE ? 1.0 : 0.0, dt, 14.0);
-    ui::ease(g_ui.shown_speed, g_state.yawspeeds[current], dt, 10.0);
-
-    auto live = (g_engine.status() == EngineStatus::ACTIVE);
-    g_ui.dial_angle = std::fmod(g_ui.dial_angle + (live ? g_ui.shown_speed : 30.0) * dt, 360.0);
-    g_ui.time += dt;
-    g_ui.pulse = (live || !g_state.warning_seen) ? 0.5 + 0.5 * std::sin(g_ui.time * 3.2) : 0.4;
 }
 
 // Sizes the window for the monitor it is on, and shrinks the whole interface
@@ -1368,16 +1332,18 @@ static void fit_window(HWND hwnd, UINT dpi, const POINT *position)
     RECT frame = {};
     AdjustWindowRectExForDpi(&frame, WINDOW_STYLE, false, 0, dpi);
 
+    const auto width = expanded_view() ? WIDTH : HOME_WIDTH;
+    const auto height = expanded_view() ? HEIGHT : HOME_HEIGHT;
     auto scale = dpi / 96.0;
     auto fit = std::min({
         1.0,
-        (ui::width(work) - ui::width(frame)) / (WIDTH * scale),
-        (ui::height(work) - ui::height(frame)) / (HEIGHT * scale)
+        (ui::width(work) - ui::width(frame)) / (width * scale),
+        (ui::height(work) - ui::height(frame)) / (height * scale)
     });
     g_ui.scale = scale * std::max(fit, 0.5);
     create_scaled_resources();
 
-    RECT window = {0, 0, S(WIDTH), S(HEIGHT)};
+    RECT window = {0, 0, S(width), S(height)};
     AdjustWindowRectExForDpi(&window, WINDOW_STYLE, false, 0, dpi);
     auto w = ui::width(window);
     auto h = ui::height(window);
@@ -1542,6 +1508,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             break;
         }
         if (g_ui.overlay == Overlay::NONE) {
+            if (wParam == VK_ESCAPE && g_ui.settings_open) {
+                click(ID_SETTINGS, 0);
+            }
             return 0;
         }
         if (wParam == VK_ESCAPE) {
@@ -1682,6 +1651,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     COLORREF caption = ui::BG_TOP;
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
 
+    if (!g_state.warning_seen) {
+        g_ui.overlay = Overlay::WARNING;
+        g_ui.overlay_drawn = Overlay::WARNING;
+    }
     fit_window(hwnd, GetDpiForWindow(hwnd), position ? &(*position) : nullptr);
 
     win32::disable_power_throttling();
@@ -1691,11 +1664,6 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     g_ui.enable_anim = g_state.enabled;
     g_ui.auto_sync_anim = g_state.auto_sync;
     g_ui.game_only_anim = g_state.game_only;
-    g_ui.shown_speed = g_state.yawspeeds[g_engine.current()];
-    if (!g_state.warning_seen) {
-        open_overlay(Overlay::WARNING);
-    }
-
     g_ui.tick_time = win32::performance_counter();
     SetTimer(hwnd, 1, 16, nullptr);
     ShowWindow(hwnd, SW_SHOWNORMAL);

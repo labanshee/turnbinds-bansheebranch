@@ -4,6 +4,7 @@ set_source_files_properties(src/turnbinds.rc PROPERTIES
     OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/turnbinds.ico"
 )
 
+target_include_directories(turnbinds-v3 PRIVATE src)
 set_property(TARGET turnbinds-v3 PROPERTY CXX_STANDARD 26)
 target_compile_definitions(turnbinds-v3 PRIVATE _WIN32_WINNT=0x0A00)
 target_compile_options(turnbinds-v3 PRIVATE

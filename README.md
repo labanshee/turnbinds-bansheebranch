@@ -6,25 +6,27 @@ The original `turnbinds.exe` was created by mat (t5mat). labanshee added the gra
 
 ## Getting started
 
-Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Version 3.0.0 saves changes to its settings automatically.
+Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Turnbinds saves changes automatically.
 
-1. Under **Controls**, click a binding and press the key or mouse button you want to use. You can bind **Turn left**, **Turn right**, **Slow-down key (hold)**, and **Switch speed**.
-2. Under **Turn Speeds**, set your presets in degrees per second. Use **+** or **−** to add or remove a preset. The app shows how long a full 360° turn takes at each speed. Press your **Switch speed** bind in-game to cycle through the presets.
-3. Under **Mouse**, enable **Match my CS2 settings automatically** or enter your in-game sensitivity manually. Set **Mouse DPI** to see the estimated mouse travel for a full turn. Set **Slow-down key speed** to the percentage of the current preset you want while holding the slow-down bind. The advanced `m_yaw` field lets you match a custom in-game value.
-4. Under **Games**, enable **Only turn while one of these games is in front** to restrict turn binds to the selected games. Use **Add a game** to edit the list, and the bottom toggle to turn the binds on or off.
+- Use **On/Off** to enable or disable the turn binds. The status beside it shows whether Turnbinds is ready, waiting for a selected game, or paused.
+- Click a turn speed to select it, or use your cycle bind in-game. The main window also shows your cycle and slowdown binds.
+- Open **Settings** to edit speeds, rebind controls, calibrate your mouse, or choose which games can use turn binds. Click a speed value to enter it exactly. **Calibration** includes automatic CS2 settings matching, sensitivity, DPI, slowdown percentage, and `m_yaw`.
 
 ## Anti-cheat
 
 Turnbinds sends simulated mouse input. Games, servers, and anti-cheat services can restrict or block simulated input. Check the rules for the game, server, or service you play on.
 
-## Building the console version
+## Building from source
 
-The C++ source in `src/` builds the original console-based Turnbinds 2.2.0. The Windows GUI is distributed here as the bundled `turnbinds-v3.exe`.
-
-Run this from the repository root with Docker to build the 64-bit Windows console executable at `build/turnbinds.exe`:
+Run this from the repository root with Docker:
 
 ```sh
 docker build . -o ./build --progress=plain
 ```
+
+The build produces two 64-bit Windows executables:
+
+- `build/turnbinds-v3.exe` is the GUI from `gui/src/`. Put a copy of `turnbinds-v3.ini` next to the executable to reuse your settings.
+- `build/turnbinds.exe` is the original 2.2.0 console version from `src/`.
 
 The bundled `turnbinds.exe` uses `turnbinds.ini`. In its console, use the up and down arrows to navigate, Enter to edit a setting or rebind a control, and the left and right arrows to cycle values or toggle a setting. Press Esc or Ctrl+C to quit.
