@@ -136,13 +136,13 @@ inline bool get_vk_string(int vk, wchar_t *result, size_t count)
     UINT scan_code;
     switch (vk) {
     case VK_LBUTTON:
-        std::swprintf(result, count, L"Left Mouse Button");
+        std::swprintf(result, count, L"Left mouse");
         return true;
     case VK_RBUTTON:
-        std::swprintf(result, count, L"Right Mouse Button");
+        std::swprintf(result, count, L"Right mouse");
         return true;
     case VK_MBUTTON:
-        std::swprintf(result, count, L"Middle Mouse Button");
+        std::swprintf(result, count, L"Middle mouse");
         return true;
     case VK_XBUTTON1:
         std::swprintf(result, count, L"Mouse 4");
