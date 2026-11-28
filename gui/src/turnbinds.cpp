@@ -383,8 +383,7 @@ struct Ui
     bool surge_pending = true;
     bool wash_quick;
     long long last_wash;
-    wave::Sprite surge;
-    wave::Sprite wash;
+    wave::Surge surge;
 
     // Extra buffers for blending the reveal and the overlay panel.
     HBITMAP layer[2];
@@ -703,8 +702,7 @@ static void start_surge(const RECT &client)
     if (!g_ui.motion) {
         return;
     }
-    // Drawn before the clock starts, so the work doesn't cost the first frames.
-    wave::build_surge(g_ui.surge, client.right, client.bottom);
+    g_ui.surge = {client.right, client.bottom};
     g_ui.wave = Ui::Wave::SURGE;
     g_ui.wave_start = win32::performance_counter();
 }
@@ -712,14 +710,10 @@ static void start_surge(const RECT &client)
 // Whether the surge has uncovered this point yet. Anywhere, once it's over.
 static bool surge_revealed(POINT point)
 {
-    if (g_ui.wave != Ui::Wave::SURGE || !wave_running() || g_ui.surge.bitmap == nullptr) {
+    if (g_ui.wave != Ui::Wave::SURGE || !wave_running()) {
         return true;
     }
-    auto dx = std::lround(wave::surge_x(g_ui.surge, wave_time()));
-    std::vector<POINT> cut = g_ui.surge.cut;
-    for (auto &p : cut) {
-        p.x += dx;
-    }
+    auto cut = g_ui.surge.cut(wave_time());
     auto region = CreatePolygonRgn(cut.data(), static_cast<int>(cut.size()), WINDING);
     auto inside = PtInRegion(region, point.x, point.y);
     DeleteObject(region);
@@ -728,16 +722,13 @@ static bool surge_revealed(POINT point)
 
 // Leaving Settings. Twice within a few seconds and it's the quick, faint
 // version: someone flicking back and forth shouldn't have to watch it again.
-static void start_wash(int width, int height)
+static void start_wash()
 {
     g_ui.wave = Ui::Wave::NONE;
     // Settings may have been left before its own reveal finished.
     g_ui.reveal_start = 0;
     if (!g_ui.motion) {
         return;
-    }
-    if (g_ui.wash.for_width != width || g_ui.wash.for_height != height) {
-        wave::build_wash(g_ui.wash, width, height);
     }
     auto now = win32::performance_counter();
     g_ui.wash_quick = g_ui.last_wash != 0 && static_cast<double>(now - g_ui.last_wash) / win32::performance_counter_frequency() < 4.0;
@@ -929,8 +920,8 @@ static void paint_header(Gdiplus::Graphics &g, HDC dc)
     // On startup the icon surfaces once the surge has passed over it: it
     // rises out of the water as the crest moves on, with a little overshoot.
     auto icon = 1.0;
-    if (g_ui.wave == Ui::Wave::SURGE && wave_running() && g_ui.surge.bitmap != nullptr) {
-        auto passed = wave::surge_passes(g_ui.surge, S(MARGIN + 16));
+    if (g_ui.wave == Ui::Wave::SURGE && wave_running()) {
+        auto passed = g_ui.surge.passes(S(MARGIN + 16), -0.3 * g_ui.surge.size());
         icon = ui::progress(wave_time(), passed + 0.04, 0.5);
     }
     if (icon >= 1.0) {
@@ -1570,14 +1561,14 @@ static void compose(HDC screen, HDC frame, const RECT &client)
     // The waves go over everything, last.
     if (wave_running()) {
         if (g_ui.wave == Ui::Wave::SURGE) {
-            if (g_ui.surge.for_width != client.right || g_ui.surge.for_height != client.bottom) {
-                wave::build_surge(g_ui.surge, client.right, client.bottom);
+            if (g_ui.surge.width != client.right || g_ui.surge.height != client.bottom) {
+                g_ui.surge = {client.right, client.bottom};
             }
             wave::draw_surge(frame, g_ui.surge, wave_time(), [&](HDC dc) {
                 paint_background(dc, client, client);
             });
-        } else if (g_ui.wave == Ui::Wave::WASH && g_ui.wash.for_width == client.right && g_ui.wash.for_height == client.bottom) {
-            wave::draw_wash(frame, g_ui.wash, wave_time(), g_ui.wash_quick);
+        } else if (g_ui.wave == Ui::Wave::WASH) {
+            wave::draw_wash(frame, client.right, client.bottom, wave_time(), g_ui.wash_quick);
         }
     }
 }
@@ -1970,9 +1961,7 @@ static void click(int id, int index)
             }
             start_reveal();
         } else {
-            RECT client;
-            GetClientRect(g_ui.hwnd, &client);
-            start_wash(client.right, client.bottom);
+            start_wash();
         }
         break;
     case ID_SPEED_CHIP:
@@ -2230,12 +2219,8 @@ static void animate(double dt)
         return static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency() > REVEAL_SWITCH;
     });
 
-    // The surge is a large picture; let it go once it has passed.
-    if (g_ui.wave == Ui::Wave::SURGE && !wave_running()) {
+    if (g_ui.wave != Ui::Wave::NONE && !wave_running()) {
         g_ui.wave = Ui::Wave::NONE;
-    }
-    if (g_ui.wave != Ui::Wave::SURGE && g_ui.surge.bitmap != nullptr) {
-        wave::release(g_ui.surge);
     }
 }
 
