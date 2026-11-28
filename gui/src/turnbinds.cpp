@@ -322,6 +322,27 @@ struct Ui
     double chip_anim = -1.0;
     double time;
 
+    // A value glows briefly when it changes by scroll or typing, to confirm it took.
+    double flash[SLOT_COUNT];
+
+    // The status line fades out and back in when it changes instead of snapping.
+    std::wstring status_text;
+    COLORREF status_color;
+    std::wstring status_next;
+    COLORREF status_next_color;
+    double status_fade = 1.0;
+
+    // A number box that was just opened: the first key typed replaces its contents.
+    bool edit_fresh;
+
+    // New rows fade in where they appear. Rects are in layout coordinates.
+    struct Fade
+    {
+        RECT rect;
+        long long start;
+    };
+    std::vector<Fade> fades;
+
     // Off when Windows is set to show fewer animations.
     bool motion = true;
 
@@ -597,9 +618,10 @@ static void value_box(Gdiplus::Graphics &g, HDC dc, int slot, const RECT &r)
     auto editing = (g_ui.editing == slot);
     auto hot = enabled ? hover(ID_VALUE, slot) : 0.0;
 
-    ui::chamfer(g, r, S(4), ui::FIELD, editing ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot), enabled ? 1.0 : 0.6);
+    auto flash = g_ui.flash[slot];
+    ui::chamfer(g, r, S(4), ui::mix(ui::FIELD, ui::AMBER_DARK, flash * 0.25), editing ? ui::AMBER : ui::mix(ui::mix(ui::BORDER, ui::AMBER, hot), ui::AMBER, flash), enabled ? 1.0 : 0.6);
     if (!editing) {
-        text(dc, r, g_state.text(slot).c_str(), enabled ? ui::AMBER : ui::FAINT, g_ui.font_value, DT_CENTER);
+        text(dc, r, g_state.text(slot).c_str(), enabled ? ui::mix(ui::AMBER, ui::WHITE, flash * 0.6) : ui::FAINT, g_ui.font_value, DT_CENTER);
     }
 
     g_ui.value_rect[slot] = r;
@@ -666,6 +688,11 @@ static void button(Gdiplus::Graphics &g, HDC dc, int id, int index, const RECT &
 
 static const wchar_t *status_label(COLORREF &color)
 {
+    if (!g_state.enabled) {
+        // The switch already says Off. Nothing to add.
+        color = ui::FAINT;
+        return L"";
+    }
     if (!g_state.warning_seen) {
         color = ui::AMBER;
         return L"Read the anti-cheat note first";
@@ -752,9 +779,10 @@ static void paint_status(Gdiplus::Graphics &g, HDC dc, int x, int y, bool show_f
     hit(ID_ENABLE, 0, rc(x, y, 106, 28));
     text(dc, rc(x + 55, y, 49, 28), g_state.enabled ? L"On" : L"Off", ui::TEXT, g_ui.font_button);
 
-    if (g_state.enabled) {
-        COLORREF color;
-        const auto label = status_label(color);
+    // The status is chosen in animate(), which fades the old one out before the new one comes in.
+    if (!g_ui.status_text.empty() && g_ui.status_fade > 0.0) {
+        auto color = g_ui.status_color;
+        auto shown = g_ui.status_fade;
 
         // Live states breathe. A paused or blocked state sits still, so
         // the difference reads at a glance.
@@ -763,10 +791,10 @@ static void paint_status(Gdiplus::Graphics &g, HDC dc, int x, int y, bool show_f
             auto period = g_engine.turning() ? 0.9 : 1.8;
             auto phase = std::fmod(g_ui.time, period) / period;
             auto spread = ui::ease_out_cubic(phase);
-            ui::disc(g, S(x + 113), S(y + 14), S(3) + std::lround(S(6) * spread), color, 0.35 * (1.0 - spread));
+            ui::disc(g, S(x + 113), S(y + 14), S(3) + std::lround(S(6) * spread), color, 0.35 * (1.0 - spread) * shown);
         }
-        ui::disc(g, S(x + 113), S(y + 14), S(3), color);
-        text(dc, rc(x + 125, y, 285, 28), label, color, g_ui.font_body);
+        ui::disc(g, S(x + 113), S(y + 14), S(3), color, shown);
+        text(dc, rc(x + 125, y, 285, 28), g_ui.status_text.c_str(), ui::mix(ui::BG_TOP, color, shown), g_ui.font_body);
     }
 
     if (show_filter && g_state.enabled && !g_state.game_only) {
@@ -798,13 +826,18 @@ static void paint_presets(Gdiplus::Graphics &g, HDC dc)
         hit(ID_SPEED_CHIP, i, r);
     }
 
+    // With the binds off the selection is still shown, but muted, so the
+    // window doesn't look armed when it isn't.
+    auto off = 1.0 - g_ui.enable_anim;
     auto d = sink(press(ID_SPEED_CHIP, current));
-    ui::chamfer(g, ui::inset(chip_rect(at), d, d), S(5), ui::AMBER_DARK, ui::AMBER);
+    ui::chamfer(g, ui::inset(chip_rect(at), d, d), S(5), ui::mix(ui::AMBER_DARK, ui::PANEL_HOT, off * 0.7), ui::mix(ui::AMBER, ui::BORDER, off * 0.6));
 
+    auto plain = ui::mix(ui::TEXT, ui::DIM, off * 0.6);
+    auto selected = ui::mix(ui::BG, ui::TEXT, off * 0.8);
     for (int i = 0; i < count; ++i) {
         auto covered = std::clamp(1.0 - std::abs(at - i), 0.0, 1.0);
         auto label = number(g_state.yawspeeds[i], 2) + L"°/s";
-        text(dc, chip_rect(i), label.c_str(), ui::mix(ui::TEXT, ui::BG, covered), g_ui.font_button, DT_CENTER);
+        text(dc, chip_rect(i), label.c_str(), ui::mix(plain, selected, covered), g_ui.font_button, DT_CENTER);
     }
 
     wchar_t cycle[64] = L"Not set";
@@ -1225,6 +1258,26 @@ static void compose(HDC screen, HDC frame, const RECT &client)
         paint(frame, client);
     }
 
+    // Newly added rows: background first, then the row on top, faded and rising.
+    if (!g_ui.fades.empty()) {
+        LayerDC out(screen, 1, client);
+        BitBlt(out.dc, 0, 0, client.right, client.bottom, frame, 0, 0, SRCCOPY);
+        for (auto &fade : g_ui.fades) {
+            auto t = static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency();
+            auto p = ui::progress(t, 0.0, REVEAL_SWITCH);
+            auto from = rc(fade.rect.left, fade.rect.top, ui::width(fade.rect), ui::height(fade.rect));
+            {
+                Gdiplus::Graphics g(out.dc);
+                g.SetClip(Gdiplus::Rect(from.left, from.top, ui::width(from), ui::height(from)));
+                paint_background(g, client);
+            }
+            auto to = from;
+            OffsetRect(&to, 0, std::lround(S(6) * (1.0 - ui::ease_out_quint(p))));
+            blend(out.dc, to, frame, from, ui::ease_out_cubic(p));
+        }
+        BitBlt(frame, 0, 0, client.right, client.bottom, out.dc, 0, 0, SRCCOPY);
+    }
+
     if (!revealing()) {
         return;
     }
@@ -1454,6 +1507,7 @@ static void finish_edit(bool commit)
     }
 
     g_state.value(slot) = sanitize(d / slot_range(slot).display_scale, slot);
+    g_ui.flash[slot] = 1.0;
     g_state.on_changed();
 }
 
@@ -1468,7 +1522,19 @@ static void begin_edit(int slot)
     g_ui.editing = slot;
     ShowWindow(g_ui.edit, SW_SHOW);
     SetFocus(g_ui.edit);
-    SendMessageW(g_ui.edit, EM_SETSEL, 0, -1);
+    // Rather than the system's blue selection, a fresh box shows its value in
+    // amber with the caret at the end, and the first key typed replaces it.
+    g_ui.edit_fresh = true;
+    auto end = GetWindowTextLengthW(g_ui.edit);
+    SendMessageW(g_ui.edit, EM_SETSEL, end, end);
+}
+
+static void set_edit_fresh(bool fresh)
+{
+    if (g_ui.edit_fresh != fresh) {
+        g_ui.edit_fresh = fresh;
+        InvalidateRect(g_ui.edit, nullptr, true);
+    }
 }
 
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
@@ -1481,11 +1547,26 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
             finish_edit(wParam == VK_RETURN);
             return 0;
         }
+        // Moving the caret means the user wants to edit, not replace.
+        if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END) {
+            set_edit_fresh(false);
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        set_edit_fresh(false);
         break;
     case WM_CHAR:
         // The edit control would beep on these.
         if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
             return 0;
+        }
+        // The first key typed into a fresh box replaces what was there.
+        if (g_ui.edit_fresh && (wParam == VK_BACK || wParam >= L' ')) {
+            set_edit_fresh(false);
+            SetWindowTextW(hwnd, L"");
+            if (wParam == VK_BACK) {
+                return 0;
+            }
         }
         break;
     case WM_KILLFOCUS:
@@ -1512,6 +1593,7 @@ static void nudge(int slot, int steps)
     }
     auto value = g_state.value(slot) + steps * slot_range(slot).step;
     g_state.value(slot) = sanitize(std::round(value * 1e6) / 1e6, slot);
+    g_ui.flash[slot] = 1.0;
     g_state.on_changed();
 }
 
@@ -1577,6 +1659,11 @@ static void click(int id, int index)
     case ID_SPEED_ADD:
         g_state.yawspeeds.push_back(std::min(g_state.yawspeeds.back() + 45.0, slot_range(0).slider_max));
         g_state.on_changed();
+        if (g_ui.motion) {
+            // Must match the row layout in paint_speeds().
+            auto y = 113 + (static_cast<int>(g_state.yawspeeds.size()) - 1) * 36;
+            g_ui.fades.push_back({{MARGIN, y - 2, MARGIN + COLUMN, y + 30}, win32::performance_counter()});
+        }
         break;
     case ID_SPEED_REMOVE:
         g_state.yawspeeds.pop_back();
@@ -1698,13 +1785,42 @@ static void animate(double dt)
         g_ui.chip_anim = current;
     }
     ui::ease(g_ui.chip_anim, current, dt, rate(18.0));
+
+    for (auto &flash : g_ui.flash) {
+        ui::ease(flash, 0.0, dt, rate(5.0));
+    }
+
+    // Status: fade the old one out, swap, fade the new one in. About 120 ms each way.
+    COLORREF color;
+    std::wstring label = status_label(color);
+    if (label != g_ui.status_next || color != g_ui.status_next_color) {
+        g_ui.status_next = label;
+        g_ui.status_next_color = color;
+    }
+    auto changing = (g_ui.status_text != g_ui.status_next || g_ui.status_color != g_ui.status_next_color);
+    auto step = g_ui.motion ? dt * 8.0 : 1.0;
+    if (changing) {
+        g_ui.status_fade = std::max(0.0, g_ui.status_fade - step);
+        if (g_ui.status_fade == 0.0 || g_ui.status_text.empty()) {
+            g_ui.status_text = g_ui.status_next;
+            g_ui.status_color = g_ui.status_next_color;
+            g_ui.status_fade = 0.0;
+        }
+    } else {
+        g_ui.status_fade = std::min(1.0, g_ui.status_fade + step);
+    }
+
+    std::erase_if(g_ui.fades, [](const Ui::Fade &fade) {
+        return static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency() > REVEAL_SWITCH;
+    });
 }
 
 static bool animating()
 {
     int count = g_state.yawspeeds.size();
     double current = std::clamp(g_engine.current(), 0, count - 1);
-    return intro_running() || revealing() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current;
+    return intro_running() || revealing() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
+        || g_ui.status_fade < 1.0 || !g_ui.fades.empty();
 }
 
 static void read_motion_setting()
@@ -1796,7 +1912,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         }
         return 0;
     case WM_CTLCOLOREDIT:
-        SetTextColor(reinterpret_cast<HDC>(wParam), ui::TEXT);
+        SetTextColor(reinterpret_cast<HDC>(wParam), g_ui.edit_fresh ? ui::AMBER : ui::TEXT);
         SetBkColor(reinterpret_cast<HDC>(wParam), ui::FIELD);
         return reinterpret_cast<LRESULT>(g_ui.edit_brush);
     case WM_MOUSEMOVE:
@@ -1826,7 +1942,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         return 0;
     case WM_SETCURSOR:
         if (reinterpret_cast<HWND>(wParam) == hwnd && LOWORD(lParam) == HTCLIENT && g_ui.hot_id != ID_NONE && g_ui.hot_id != ID_OVERLAY && g_ui.hot_id != ID_OVERLAY_PANEL) {
-            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            // Number boxes take typing, so they get the text cursor.
+            SetCursor(LoadCursor(nullptr, g_ui.hot_id == ID_VALUE ? IDC_IBEAM : IDC_HAND));
             return true;
         }
         break;

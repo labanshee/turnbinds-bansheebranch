@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cwchar>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -98,6 +99,12 @@ inline std::vector<OpenWindow> open_windows()
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         if (pid == GetCurrentProcessId()) {
+            return true;
+        }
+
+        // Nor any other copy of Turnbinds, GUI or console. Neither is a game.
+        wchar_t cls[64];
+        if (GetClassNameW(hwnd, cls, std::size(cls)) && std::wcsncmp(cls, L"turnbinds", 9) == 0) {
             return true;
         }
 
