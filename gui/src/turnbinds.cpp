@@ -477,14 +477,25 @@ static void text(HDC dc, const RECT &r, const wchar_t *s, COLORREF color, HFONT 
     SetBkMode(dc, TRANSPARENT);
     SetTextCharacterExtra(dc, spacing);
     auto prev = SelectObject(dc, font);
+
+    // DrawText centres and right-aligns letter-spaced text as if it had no
+    // extra spacing, then draws it wider, so it lands off to the right. Work
+    // out the real width (less the gap after the last letter) and place it
+    // ourselves.
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, s, std::wcslen(s), &size);
+    auto visible = size.cx - (spacing > 0 && *s != L'\0' ? spacing : 0);
+    if (spacing > 0 && (flags & (DT_CENTER | DT_RIGHT))) {
+        auto left = (flags & DT_CENTER) ? r.left + (ui::width(r) - visible) / 2 : r.right - visible;
+        rect.left = std::max(r.left, left);
+        flags &= ~(DT_CENTER | DT_RIGHT);
+    }
     DrawTextW(dc, s, -1, &rect, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
 #ifndef NDEBUG
     // Debug builds outline any label that doesn't fit, so a wording change
     // can't quietly turn into an ellipsis.
-    RECT needed = {0, 0, 0, 0};
-    DrawTextW(dc, s, -1, &needed, DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT);
-    if (ui::width(needed) > ui::width(r)) {
+    if (visible > ui::width(r)) {
         auto brush = CreateSolidBrush(ui::RED);
         FrameRect(dc, &r, brush);
         DeleteObject(brush);
@@ -1176,7 +1187,7 @@ static void paint_warning(Gdiplus::Graphics &g, HDC dc, double shown)
     auto pad = S(28);
     auto inner = width - 2 * pad;
 
-    auto height = pad + S(30) + S(10) + S(20) + S(16);
+    auto height = pad + S(30) + S(14);
     for (auto &block : WARNING_BLOCKS) {
         height += S(14) + S(4) + paragraph(dc, {0, 0, inner, 0}, block.body, 0, g_ui.font_body, false) + S(14);
     }
@@ -1189,9 +1200,7 @@ static void paint_warning(Gdiplus::Graphics &g, HDC dc, double shown)
 
     ui::warning_sign(g, left, y + S(2), S(26), ui::AMBER, ui::BG_TOP);
     text(dc, {left + S(38), y, right, y + S(30)}, L"BEFORE YOU PLAY", ui::AMBER, g_ui.font_heading, DT_LEFT, S(2));
-    y += S(30) + S(10);
-    text(dc, {left, y, right, y + S(20)}, L"Four short points about anti-cheat. Worth the half minute.", ui::TEXT, g_ui.font_body);
-    y += S(20) + S(16);
+    y += S(30) + S(14);
 
     for (auto &block : WARNING_BLOCKS) {
         text(dc, {left, y, right, y + S(14)}, block.heading, ui::DIM, g_ui.font_caps, DT_LEFT, S(1));
