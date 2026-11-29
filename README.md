@@ -6,7 +6,13 @@ Turnbinds was created by mat (t5mat); labanshee added the graphical interface. [
 
 ## Getting started
 
-Download [turnbinds-v3.exe](./turnbinds-v3.exe) and run it. Your settings are saved automatically to `turnbinds-v3.ini`, next to the exe.
+1. Download `turnbinds-v3.exe` from the [latest release](../../releases/latest).
+2. Put it in a folder of its own, such as `Documents\Turnbinds`. Your settings are saved next to it in `turnbinds-v3.ini`.
+3. Double-click it. There's nothing to install, and it needs 64-bit Windows 10 or 11.
+
+**"Windows protected your PC"?** Windows shows this for apps that aren't code-signed, which Turnbinds isn't. Click **More info**, then **Run anyway**. You'll only be asked the first time. If your browser warns about the download, choose **Keep**.
+
+To update, download the new exe and replace the old one; your settings stay. To uninstall, delete the folder.
 
 - The **On/Off** switch turns the binds on and off. Next to it you'll see whether Turnbinds is ready, waiting for your game, or paused.
 - Click a speed to use it, or press your next-speed key in-game. The bottom of the window reminds you which keys cycle speeds and slow you down.

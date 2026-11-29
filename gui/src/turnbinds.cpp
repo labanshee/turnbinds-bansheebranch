@@ -1421,6 +1421,7 @@ static void paint(HDC dc, const RECT &client)
         paint_controls(g, dc);
         paint_mouse(g, dc);
         paint_games(g, dc);
+        text(dc, rc(MARGIN, 506, COLUMN, 20), L"GUI by labanshee  ·  built on Turnbinds by t5mat", ui::FAINT, g_ui.font_small);
     } else {
         paint_status(g, dc, MARGIN, 60, true);
         paint_presets(g, dc);
