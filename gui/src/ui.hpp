@@ -53,6 +53,32 @@ inline void ease(double &value, double target, double dt, double rate)
     }
 }
 
+// Timed curves, for motion that has to start and finish on a schedule.
+inline double progress(double time, double delay, double duration)
+{
+    return std::clamp((time - delay) / duration, 0.0, 1.0);
+}
+
+inline double ease_out_cubic(double t)
+{
+    auto u = 1.0 - t;
+    return 1.0 - u * u * u;
+}
+
+inline double ease_out_quint(double t)
+{
+    auto u = 1.0 - t;
+    return 1.0 - u * u * u * u * u;
+}
+
+// Overshoots a touch before settling, like something with a little weight to it.
+inline double ease_out_back(double t)
+{
+    constexpr auto c = 1.4;
+    auto u = t - 1.0;
+    return 1.0 + (c + 1.0) * u * u * u + c * u * u;
+}
+
 inline int width(const RECT &r)
 {
     return r.right - r.left;
@@ -94,6 +120,24 @@ inline void chamfer(Gdiplus::Graphics &g, const RECT &r, int cut, COLORREF fill,
         Gdiplus::Pen pen(color(edge, alpha));
         g.DrawPolygon(&pen, points, static_cast<INT>(std::size(points)));
     }
+}
+
+// Just the outline of a chamfered box, for the keyboard focus ring.
+inline void chamfer_outline(Gdiplus::Graphics &g, const RECT &r, int cut, COLORREF c, double alpha, double thickness)
+{
+    auto left = static_cast<Gdiplus::REAL>(r.left);
+    auto top = static_cast<Gdiplus::REAL>(r.top);
+    auto right = static_cast<Gdiplus::REAL>(r.right);
+    auto bottom = static_cast<Gdiplus::REAL>(r.bottom);
+    auto k = static_cast<Gdiplus::REAL>(cut);
+
+    Gdiplus::PointF points[] = {
+        {left + k, top}, {right - k, top}, {right, top + k}, {right, bottom - k},
+        {right - k, bottom}, {left + k, bottom}, {left, bottom - k}, {left, top + k}
+    };
+    Gdiplus::Pen pen(color(c, alpha), static_cast<Gdiplus::REAL>(thickness));
+    pen.SetLineJoin(Gdiplus::LineJoinMiter);
+    g.DrawPolygon(&pen, points, static_cast<INT>(std::size(points)));
 }
 
 // A bar with fully rounded ends.

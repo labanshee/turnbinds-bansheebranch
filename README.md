@@ -2,19 +2,26 @@
 
 Turnbinds is a Windows utility for Counter-Strike 2 and other Source games. Hold a key or mouse button to turn left or right at a steady speed using simulated mouse movement. Switch between preset speeds in-game for surf and other movement modes.
 
-The original `turnbinds.exe` was created by mat (t5mat). labanshee added the graphical interface. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
+Turnbinds was created by mat (t5mat); labanshee added the graphical interface. [Original Turnbinds project](https://github.com/t5mat/turnbinds)
 
 ## Getting started
 
-Download [turnbinds-v3.exe](./turnbinds-v3.exe) and [turnbinds-v3.ini](./turnbinds-v3.ini) into the same folder, then run the executable on Windows. Turnbinds saves changes automatically.
+Download [turnbinds-v3.exe](./turnbinds-v3.exe) and run it. Your settings are saved automatically to `turnbinds-v3.ini`, next to the exe.
 
-- Use **On/Off** to enable or disable the turn binds. The status beside it shows whether Turnbinds is ready, waiting for a selected game, or paused.
-- Click a turn speed to select it, or use your cycle bind in-game. The main window also shows your cycle and slowdown binds.
-- Open **Settings** to edit speeds, rebind controls, calibrate your mouse, or choose which games can use turn binds. Click a speed value to enter it exactly. **Calibration** includes automatic CS2 settings matching, sensitivity, DPI, slowdown percentage, and `m_yaw`.
+- The **On/Off** switch turns the binds on and off. Next to it you'll see whether Turnbinds is ready, waiting for your game, or paused.
+- Click a speed to use it, or press your next-speed key in-game. The bottom of the window reminds you which keys cycle speeds and slow you down.
+- **Settings** is where you edit speeds, rebind keys, set up your mouse and choose which games Turnbinds works in. Click any number to type an exact value, or scroll over it to nudge it. Under **Mouse** you can pull your sensitivity straight from CS2, and set your DPI, slow-turn speed and `m_yaw`.
+- Everything works from the keyboard too. Tab moves between controls, Enter or Space presses, and the arrow keys nudge a slider or number (hold Shift for steps of 10). Keys 1 to 6 pick a speed.
 
 ## Anti-cheat
 
-Turnbinds sends simulated mouse input. Games, servers, and anti-cheat services can restrict or block simulated input. Check the rules for the game, server, or service you play on.
+Turnbinds moves your mouse for you. It never reads or changes the game, but anti-cheat can still tell the movement isn't coming from your hand.
+
+- **FACEIT and other third-party anti-cheat:** quit Turnbinds before you play there. Those platforms ban scripts and macros that give an edge, and they can ban your account for it.
+- **Valve matchmaking:** Valve doesn't publish what VAC checks for, and automated input can get you kicked from official matches. No one can tell you it's safe there.
+- **Where to use it:** offline practice, and community surf, bhop and movement servers that allow turn binds. Rules differ from server to server, so check first.
+
+Using Turnbinds is at your own risk.
 
 ## Building from source
 
@@ -24,9 +31,4 @@ Run this from the repository root with Docker:
 docker build . -o ./build --progress=plain
 ```
 
-The build produces two 64-bit Windows executables:
-
-- `build/turnbinds-v3.exe` is the GUI from `gui/src/`. Put a copy of `turnbinds-v3.ini` next to the executable to reuse your settings.
-- `build/turnbinds.exe` is the original 2.2.0 console version from `src/`.
-
-The bundled `turnbinds.exe` uses `turnbinds.ini`. In its console, use the up and down arrows to navigate, Enter to edit a setting or rebind a control, and the left and right arrows to cycle values or toggle a setting. Press Esc or Ctrl+C to quit.
+This produces `build/turnbinds-v3.exe`, a 64-bit Windows executable built from `gui/src/`.

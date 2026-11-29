@@ -1,0 +1,9 @@
+# Settings are written next to the exe on first run and are personal.
+*.ini
+
+# Build output.
+/build/
+
+# Loose screenshots in the repo root.
+/*.jpg
+/*.png

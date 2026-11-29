@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cwchar>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <windows.h>
@@ -20,6 +22,7 @@
 #include "game.hpp"
 #include "engine.hpp"
 #include "ui.hpp"
+#include "wave.hpp"
 
 using namespace common;
 
@@ -68,8 +71,8 @@ static constexpr Range slot_range(int slot)
 static constexpr const wchar_t *BIND_NAMES[] = {
     L"Turn left",
     L"Turn right",
-    L"Slow-down key (hold)",
-    L"Switch speed"
+    L"Slow turn (hold)",
+    L"Next speed"
 };
 
 static std::wstring format(const wchar_t *fmt, ...)
@@ -195,7 +198,7 @@ static Engine g_engine;
 
 // The layout is written for a 96 DPI window of this size and scaled from there.
 constexpr auto WIDTH = 980;
-constexpr auto HEIGHT = 582;
+constexpr auto HEIGHT = 540;
 constexpr auto HOME_WIDTH = 664;
 constexpr auto HOME_HEIGHT = 206;
 constexpr auto MARGIN = 20;
@@ -284,7 +287,6 @@ struct Ui
     HWND edit;
     WNDPROC edit_proc;
     HINSTANCE instance;
-    HICON icon;
     HBRUSH edit_brush;
     HBITMAP buffer;
     SIZE buffer_size;
@@ -319,6 +321,75 @@ struct Ui
     double auto_sync_anim;
     double game_only_anim;
     double overlay_anim;
+    double chip_anim = -1.0;
+    double time;
+
+    // A value glows briefly when it changes by scroll or typing, to confirm it took.
+    double flash[SLOT_COUNT];
+
+    // The status line fades out and back in when it changes instead of snapping.
+    std::wstring status_text;
+    COLORREF status_color;
+    std::wstring status_next;
+    COLORREF status_next_color;
+    double status_fade = 1.0;
+
+    // A number box that was just opened: the first key typed replaces its contents.
+    bool edit_fresh;
+
+    // Keyboard focus. The ring only shows once the keyboard has been used,
+    // and glides from one control to the next.
+    int focus_id = ID_NONE;
+    int focus_index;
+    int return_id = ID_NONE;
+    int return_index;
+    bool keyboard;
+    double ring[4];
+    double ring_target[4];
+    double ring_alpha;
+    bool ring_shown;
+
+    // Tooltips: shown once the pointer (or keyboard focus) has rested on a control a moment.
+    int tip_source_id = ID_NONE;
+    int tip_source_index;
+    double tip_rest;
+    int tip_id = ID_NONE;
+    int tip_index;
+    double tip_anim;
+    bool draw_tip = true;
+    RECT tip_rect;
+
+    // New rows fade in where they appear. Rects are in layout coordinates.
+    struct Fade
+    {
+        RECT rect;
+        long long start;
+    };
+    std::vector<Fade> fades;
+
+    // Off when Windows is set to show fewer animations.
+    bool motion = true;
+
+    // Opening Settings: content fades and rises into place.
+    long long reveal_start;
+    double reveal_length;
+
+    // The wave: the surge that washes the window in on startup, and the
+    // wash that runs back across it when leaving Settings. Neither blocks
+    // input; they only draw over a page that already works.
+    enum class Wave { NONE, SURGE, WASH };
+    Wave wave;
+    long long wave_start;
+    bool surge_pending = true;
+    bool wash_quick;
+    long long last_wash;
+    wave::Surge surge;
+
+    // Extra buffers for blending the reveal and the overlay panel.
+    HBITMAP layer[2];
+    SIZE layer_size;
+    bool draw_panel = true;
+    RECT panel_rect;
 
     bool settings_open;
     Overlay overlay;
@@ -330,9 +401,44 @@ struct Ui
     BindCapturer bind_capturer;
 
     bool dirty;
-    int tick;
     long long tick_time;
+
+    // The background gradient, drawn once per window size and copied in each frame.
+    HBITMAP background;
+    SIZE background_size;
 } g_ui;
+
+// Frames are paced by the compositor rather than a WM_TIMER, whose 16 ms
+// requests Windows rounds and coalesces into an uneven 30-40 fps. A thread
+// waits for each display refresh and posts a frame message, never more than
+// one at a time, so the window updates once per refresh at any refresh rate.
+constexpr UINT WM_APP_FRAME = WM_APP + 1;
+static std::atomic<bool> g_frame_pending;
+static std::atomic<bool> g_frame_running;
+static std::thread g_frame_thread;
+
+static void start_frame_clock(HWND hwnd)
+{
+    g_frame_running = true;
+    g_frame_thread = std::thread([hwnd] {
+        while (g_frame_running) {
+            if (FAILED(DwmFlush())) {
+                Sleep(16);
+            }
+            if (!g_frame_pending.exchange(true)) {
+                PostMessageW(hwnd, WM_APP_FRAME, 0, 0);
+            }
+        }
+    });
+}
+
+static void stop_frame_clock()
+{
+    g_frame_running = false;
+    if (g_frame_thread.joinable()) {
+        g_frame_thread.join();
+    }
+}
 
 static int S(double value)
 {
@@ -363,12 +469,6 @@ static void create_scaled_resources()
     if (g_ui.edit != nullptr) {
         SendMessageW(g_ui.edit, WM_SETFONT, reinterpret_cast<WPARAM>(g_ui.font_value), true);
     }
-
-    // The header icon is scaled along with the text.
-    if (g_ui.icon != nullptr) {
-        DestroyIcon(g_ui.icon);
-    }
-    g_ui.icon = static_cast<HICON>(LoadImageW(g_ui.instance, MAKEINTRESOURCEW(1), IMAGE_ICON, S(32), S(32), LR_DEFAULTCOLOR));
 }
 
 static void text(HDC dc, const RECT &r, const wchar_t *s, COLORREF color, HFONT font, UINT flags = DT_LEFT, int spacing = 0)
@@ -378,7 +478,31 @@ static void text(HDC dc, const RECT &r, const wchar_t *s, COLORREF color, HFONT 
     SetBkMode(dc, TRANSPARENT);
     SetTextCharacterExtra(dc, spacing);
     auto prev = SelectObject(dc, font);
+
+    // DrawText centres and right-aligns letter-spaced text as if it had no
+    // extra spacing, then draws it wider, so it lands off to the right. Work
+    // out the real width (less the gap after the last letter) and place it
+    // ourselves.
+    SIZE size = {};
+    GetTextExtentPoint32W(dc, s, std::wcslen(s), &size);
+    auto visible = size.cx - (spacing > 0 && *s != L'\0' ? spacing : 0);
+    if (spacing > 0 && (flags & (DT_CENTER | DT_RIGHT))) {
+        auto left = (flags & DT_CENTER) ? r.left + (ui::width(r) - visible) / 2 : r.right - visible;
+        rect.left = std::max(r.left, left);
+        flags &= ~(DT_CENTER | DT_RIGHT);
+    }
     DrawTextW(dc, s, -1, &rect, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+#ifndef NDEBUG
+    // Debug builds outline any label that doesn't fit, so a wording change
+    // can't quietly turn into an ellipsis.
+    if (visible > ui::width(r)) {
+        auto brush = CreateSolidBrush(ui::RED);
+        FrameRect(dc, &r, brush);
+        DeleteObject(brush);
+    }
+#endif
+
     SelectObject(dc, prev);
     SetTextCharacterExtra(dc, 0);
 }
@@ -437,6 +561,208 @@ static double press(int id, int index = 0)
     return g_ui.press[id][index];
 }
 
+static bool focusable(int id)
+{
+    return id != ID_NONE && id != ID_OVERLAY && id != ID_OVERLAY_PANEL;
+}
+
+// Tab order is paint order, except that controls sharing a row go left to
+// right (the header buttons, for one, are laid out from the right edge).
+static std::vector<Hit> focus_order()
+{
+    std::vector<Hit> list;
+    for (auto &h : g_ui.hits) {
+        if (focusable(h.id)) {
+            list.push_back(h);
+        }
+    }
+    for (auto swapped = true; swapped; ) {
+        swapped = false;
+        for (size_t i = 0; i + 1 < list.size(); ++i) {
+            auto &a = list[i];
+            auto &b = list[i + 1];
+            if (std::abs(a.rect.top - b.rect.top) < S(8) && a.rect.left > b.rect.left) {
+                std::swap(a, b);
+                swapped = true;
+            }
+        }
+    }
+    return list;
+}
+
+static const Hit *focused_hit()
+{
+    for (auto &h : g_ui.hits) {
+        if (h.id == g_ui.focus_id && h.index == g_ui.focus_index) {
+            return &h;
+        }
+    }
+    return nullptr;
+}
+
+static void set_focus(int id, int index)
+{
+    g_ui.focus_id = id;
+    g_ui.focus_index = index;
+}
+
+static void move_focus(int direction)
+{
+    auto list = focus_order();
+    if (list.empty()) {
+        return;
+    }
+    int count = list.size();
+    int at = -1;
+    for (int i = 0; i < count; ++i) {
+        if (list[i].id == g_ui.focus_id && list[i].index == g_ui.focus_index) {
+            at = i;
+        }
+    }
+    // Nothing focused yet: Tab starts at the first control, Shift+Tab at the last.
+    auto next = (at < 0) ? (direction > 0 ? 0 : count - 1) : (at + direction + count) % count;
+    set_focus(list[next].id, list[next].index);
+    g_ui.keyboard = true;
+}
+
+// Painting only decides where the ring should be; animate() moves it there,
+// so it travels at the same speed however often the window repaints.
+static void paint_focus(Gdiplus::Graphics &g)
+{
+    auto h = focused_hit();
+    g_ui.ring_shown = g_ui.keyboard && h != nullptr && g_ui.editing == -1 && g_ui.capturing == -1;
+
+    if (g_ui.ring_shown) {
+        // A slider's click area is padded for easy grabbing; the ring hugs the track instead.
+        auto target = (h->id == ID_SLIDER)
+            ? ui::inset(g_ui.slider_rect[h->index], -S(7), -S(2))
+            : ui::inset(h->rect, -S(3), -S(3));
+        g_ui.ring_target[0] = target.left;
+        g_ui.ring_target[1] = target.top;
+        g_ui.ring_target[2] = target.right;
+        g_ui.ring_target[3] = target.bottom;
+
+        // Appearing from nothing, the ring starts where it's going rather than flying in.
+        if (g_ui.ring_alpha < 0.05 || !g_ui.motion) {
+            std::copy(std::begin(g_ui.ring_target), std::end(g_ui.ring_target), std::begin(g_ui.ring));
+        }
+    }
+    if (g_ui.ring_alpha < 0.01) {
+        return;
+    }
+
+    RECT r = {
+        static_cast<LONG>(std::lround(g_ui.ring[0])), static_cast<LONG>(std::lround(g_ui.ring[1])),
+        static_cast<LONG>(std::lround(g_ui.ring[2])), static_cast<LONG>(std::lround(g_ui.ring[3]))
+    };
+    ui::chamfer_outline(g, r, S(6), ui::AMBER, g_ui.ring_alpha, std::max(1.5, 1.5 * g_ui.scale));
+}
+
+static bool expanded_view();
+
+// Seconds since the reveal started, or a large number when there isn't one.
+static double reveal_time()
+{
+    if (g_ui.reveal_start == 0) {
+        return 1e9;
+    }
+    return static_cast<double>(win32::performance_counter() - g_ui.reveal_start) / win32::performance_counter_frequency();
+}
+
+static bool revealing()
+{
+    return reveal_time() < g_ui.reveal_length;
+}
+
+static double wave_time()
+{
+    return static_cast<double>(win32::performance_counter() - g_ui.wave_start) / win32::performance_counter_frequency();
+}
+
+static bool wave_running()
+{
+    switch (g_ui.wave) {
+    case Ui::Wave::SURGE:
+        return wave_time() < wave::SURGE_LENGTH;
+    case Ui::Wave::WASH:
+        return wave_time() < (g_ui.wash_quick ? wave::WASH_QUICK_LENGTH : wave::WASH_LENGTH);
+    default:
+        return false;
+    }
+}
+
+static bool intro_running()
+{
+    return g_ui.surge_pending || (g_ui.wave == Ui::Wave::SURGE && wave_running());
+}
+
+static void start_surge(const RECT &client)
+{
+    g_ui.surge_pending = false;
+    if (!g_ui.motion) {
+        return;
+    }
+    g_ui.surge = {client.right, client.bottom};
+    g_ui.wave = Ui::Wave::SURGE;
+    g_ui.wave_start = win32::performance_counter();
+}
+
+// Whether the surge has uncovered this point yet. Anywhere, once it's over.
+static bool surge_revealed(POINT point)
+{
+    if (g_ui.wave != Ui::Wave::SURGE || !wave_running()) {
+        return true;
+    }
+    auto cut = g_ui.surge.cut(wave_time());
+    auto region = CreatePolygonRgn(cut.data(), static_cast<int>(cut.size()), WINDING);
+    auto inside = PtInRegion(region, point.x, point.y);
+    DeleteObject(region);
+    return inside;
+}
+
+// Leaving Settings. Twice within a few seconds and it's the quick, faint
+// version: someone flicking back and forth shouldn't have to watch it again.
+static void start_wash()
+{
+    g_ui.wave = Ui::Wave::NONE;
+    // Settings may have been left before its own reveal finished.
+    g_ui.reveal_start = 0;
+    if (!g_ui.motion) {
+        return;
+    }
+    auto now = win32::performance_counter();
+    g_ui.wash_quick = g_ui.last_wash != 0 && static_cast<double>(now - g_ui.last_wash) / win32::performance_counter_frequency() < 4.0;
+    g_ui.last_wash = now;
+    g_ui.wave = Ui::Wave::WASH;
+    g_ui.wave_start = now;
+}
+
+// A part of the window that fades and rises in as one piece. Coordinates are
+// in the unscaled layout, like everything else.
+struct Band
+{
+    int left;
+    int top;
+    int right;
+    int bottom;
+    double delay;
+};
+
+constexpr auto REVEAL_SWITCH = 0.30;
+
+static std::vector<Band> reveal_bands();
+
+static void start_reveal()
+{
+    if (!g_ui.motion) {
+        g_ui.reveal_start = 0;
+        return;
+    }
+    g_ui.reveal_start = win32::performance_counter();
+    auto bands = reveal_bands();
+    g_ui.reveal_length = bands.back().delay + REVEAL_SWITCH;
+}
+
 static void section(Gdiplus::Graphics &g, HDC dc, int x, int y, const wchar_t *title, int width = COLUMN)
 {
     ui::fill(g, rc(x, y + 3, 3, 13), ui::AMBER);
@@ -478,9 +804,10 @@ static void value_box(Gdiplus::Graphics &g, HDC dc, int slot, const RECT &r)
     auto editing = (g_ui.editing == slot);
     auto hot = enabled ? hover(ID_VALUE, slot) : 0.0;
 
-    ui::chamfer(g, r, S(4), ui::FIELD, editing ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot), enabled ? 1.0 : 0.6);
+    auto flash = g_ui.flash[slot];
+    ui::chamfer(g, r, S(4), ui::mix(ui::FIELD, ui::AMBER_DARK, flash * 0.25), editing ? ui::AMBER : ui::mix(ui::mix(ui::BORDER, ui::AMBER, hot), ui::AMBER, flash), enabled ? 1.0 : 0.6);
     if (!editing) {
-        text(dc, r, g_state.text(slot).c_str(), enabled ? ui::AMBER : ui::FAINT, g_ui.font_value, DT_CENTER);
+        text(dc, r, g_state.text(slot).c_str(), enabled ? ui::mix(ui::AMBER, ui::WHITE, flash * 0.6) : ui::FAINT, g_ui.font_value, DT_CENTER);
     }
 
     g_ui.value_rect[slot] = r;
@@ -493,9 +820,22 @@ static void toggle(Gdiplus::Graphics &g, int id, const RECT &r, double on)
 {
     ui::pill(g, r, ui::mix(ui::mix(ui::TRACK, ui::BORDER, hover(id)), ui::AMBER, on));
 
+    // While held, the knob stretches towards the side it is about to travel to.
     auto radius = ui::height(r) / 2 - S(3);
-    int x = r.left + ui::height(r) / 2 + std::lround((ui::width(r) - ui::height(r)) * on);
-    ui::disc(g, x, (r.top + r.bottom) / 2, radius, ui::mix(ui::DIM, ui::WHITE, on));
+    auto stretch = g_ui.motion ? S(6) * press(id) : 0.0;
+    auto x = r.left + ui::height(r) / 2.0 + (ui::width(r) - ui::height(r)) * on;
+    auto cy = (r.top + r.bottom) / 2;
+    RECT knob = {
+        static_cast<LONG>(std::lround(x - radius - stretch * on)), cy - radius,
+        static_cast<LONG>(std::lround(x + radius + stretch * (1.0 - on))), cy + radius
+    };
+    ui::pill(g, knob, ui::mix(ui::DIM, ui::WHITE, on));
+}
+
+// How far a pressed control sinks, in pixels.
+static int sink(double down)
+{
+    return g_ui.motion ? static_cast<int>(std::lround(down * 1.5 * g_ui.scale)) : 0;
 }
 
 // Width a button needs to show its label in full, including letter spacing and padding.
@@ -509,8 +849,23 @@ static void button(Gdiplus::Graphics &g, HDC dc, int id, int index, const RECT &
     auto hot = enabled ? hover(id, index) : 0.0;
     auto down = enabled ? press(id, index) : 0.0;
 
-    ui::chamfer(g, r, S(5), ui::mix(ui::PANEL, ui::PANEL_HOT, std::max(hot, down)), ui::mix(ui::BORDER, ui::AMBER, hot * 0.8), enabled ? 1.0 : 0.5);
-    text(dc, r, label, enabled ? ui::mix(ui::DIM, ui::TEXT, hot) : ui::FAINT, g_ui.font_caps, DT_CENTER, S(1));
+    // Pressing sinks the face slightly and darkens it, and the label goes with it.
+    auto d = sink(down);
+    auto face = ui::inset(r, d, d);
+    auto fill = ui::mix(ui::mix(ui::PANEL, ui::PANEL_HOT, hot), ui::FIELD, down * 0.7);
+    ui::chamfer(g, face, S(5), fill, ui::mix(ui::BORDER, ui::AMBER, std::max(hot * 0.75, down)), enabled ? 1.0 : 0.5);
+
+    // An amber rule opens out from the middle of the bottom edge on hover.
+    if (hot > 0.01) {
+        auto half = (ui::width(face) / 2.0 - S(8)) * ui::ease_out_cubic(hot);
+        auto mid = (face.left + face.right) / 2.0;
+        auto y = face.bottom - S(3);
+        ui::line(g, mid - half, y, mid + half, y, std::max(1, S(1)), ui::AMBER, 0.85 * hot);
+    }
+
+    auto label_rect = face;
+    OffsetRect(&label_rect, 0, d > 0 ? 1 : 0);
+    text(dc, label_rect, label, enabled ? ui::mix(ui::DIM, ui::TEXT, std::max(hot, down)) : ui::FAINT, g_ui.font_caps, DT_CENTER, S(1));
 
     if (enabled) {
         hit(id, index, r);
@@ -519,29 +874,34 @@ static void button(Gdiplus::Graphics &g, HDC dc, int id, int index, const RECT &
 
 static const wchar_t *status_label(COLORREF &color)
 {
+    if (!g_state.enabled) {
+        // The switch already says Off. Nothing to add.
+        color = ui::FAINT;
+        return L"";
+    }
     if (!g_state.warning_seen) {
         color = ui::AMBER;
-        return L"Please read the warning";
+        return L"Read the anti-cheat note first";
     }
     if (g_state.old_instance) {
         color = ui::RED;
-        return L"Close the older Turnbinds window";
+        return L"Close the old console version first";
     }
     if (g_ui.capturing != -1) {
         color = ui::BLUE;
-        return L"Waiting for a bind";
+        return L"Waiting for a key";
     }
 
     switch (g_engine.status()) {
     case EngineStatus::WAITING_FOR_GAME:
         color = ui::BLUE;
-        return L"Waiting for a selected game";
+        return L"Waiting for your game";
     case EngineStatus::ACTIVE:
         color = ui::AMBER;
         return g_engine.turning() ? L"Turning" : L"Ready";
     case EngineStatus::CURSOR_VISIBLE:
         color = ui::BLUE;
-        return L"Paused · cursor visible";
+        return L"Paused while your cursor is showing";
     default:
         color = ui::FAINT;
         return L"Paused";
@@ -556,17 +916,36 @@ static bool expanded_view()
 static void paint_header(Gdiplus::Graphics &g, HDC dc)
 {
     const auto width = expanded_view() ? WIDTH : HOME_WIDTH;
-    DrawIconEx(dc, S(MARGIN), S(16), g_ui.icon, S(32), S(32), 0, nullptr, DI_NORMAL);
-    text(dc, rc(MARGIN + 42, 13, 230, 36), g_ui.settings_open ? L"Settings" : g_ui.title.c_str(), ui::AMBER, g_ui.font_logo);
+
+    // On startup the icon surfaces once the surge has passed over it: it
+    // rises out of the water as the crest moves on, with a little overshoot.
+    auto icon = 1.0;
+    if (g_ui.wave == Ui::Wave::SURGE && wave_running()) {
+        auto passed = g_ui.surge.passes(S(MARGIN + 16), -0.3 * g_ui.surge.size());
+        icon = ui::progress(wave_time(), passed + 0.04, 0.5);
+    }
+    if (icon >= 1.0) {
+        wave::draw_icon(g, S(MARGIN), S(16), S(32));
+    } else if (icon > 0.0) {
+        auto state = g.Save();
+        auto grow = 0.35 + 0.65 * ui::ease_out_back(icon);
+        g.TranslateTransform(static_cast<Gdiplus::REAL>(S(MARGIN + 16)), static_cast<Gdiplus::REAL>(S(32) + S(6) * (1.0 - ui::ease_out_cubic(icon))));
+        g.RotateTransform(static_cast<Gdiplus::REAL>(-40.0 * (1.0 - ui::ease_out_cubic(icon))));
+        g.ScaleTransform(static_cast<Gdiplus::REAL>(grow), static_cast<Gdiplus::REAL>(grow));
+        wave::draw_icon(g, -S(16), -S(16), S(32));
+        g.Restore(state);
+    }
+
+    text(dc, rc(MARGIN + 42, 13, 230, 36), g_ui.settings_open ? L"SETTINGS" : g_ui.title.c_str(), ui::AMBER, g_ui.font_logo);
 
     // Size each button to the longer of its two labels so it doesn't jump when the label changes.
     auto right = S(width - MARGIN);
-    auto settings_w = std::max({S(88), button_width(dc, L"Settings"), button_width(dc, L"Back")});
-    button(g, dc, ID_SETTINGS, 0, {right - settings_w, S(18), right, S(48)}, g_ui.settings_open ? L"Back" : L"Settings");
+    auto settings_w = std::max({S(88), button_width(dc, L"SETTINGS"), button_width(dc, L"DONE")});
+    button(g, dc, ID_SETTINGS, 0, {right - settings_w, S(18), right, S(48)}, g_ui.settings_open ? L"DONE" : L"SETTINGS");
     right -= settings_w + S(8);
-    auto warning_w = std::max(button_width(dc, L"Anti-cheat info"), button_width(dc, L"Read warning"));
+    auto warning_w = std::max(button_width(dc, L"ANTI-CHEAT"), button_width(dc, L"READ FIRST"));
     button(g, dc, ID_WARNING, 0, {right - warning_w, S(18), right, S(48)},
-           g_state.warning_seen ? L"Anti-cheat info" : L"Read warning");
+           g_state.warning_seen ? L"ANTI-CHEAT" : L"READ FIRST");
 }
 
 static void paint_status(Gdiplus::Graphics &g, HDC dc, int x, int y, bool show_filter)
@@ -576,15 +955,26 @@ static void paint_status(Gdiplus::Graphics &g, HDC dc, int x, int y, bool show_f
     hit(ID_ENABLE, 0, rc(x, y, 106, 28));
     text(dc, rc(x + 55, y, 49, 28), g_state.enabled ? L"On" : L"Off", ui::TEXT, g_ui.font_button);
 
-    if (g_state.enabled) {
-        COLORREF color;
-        const auto label = status_label(color);
-        ui::disc(g, S(x + 113), S(y + 14), S(3), color);
-        text(dc, rc(x + 125, y, 285, 28), label, color, g_ui.font_body);
+    // The status is chosen in animate(), which fades the old one out before the new one comes in.
+    if (!g_ui.status_text.empty() && g_ui.status_fade > 0.0) {
+        auto color = g_ui.status_color;
+        auto shown = g_ui.status_fade;
+
+        // Live states breathe. A paused or blocked state sits still, so
+        // the difference reads at a glance.
+        auto live = (color == ui::AMBER || color == ui::BLUE);
+        if (live && g_ui.motion) {
+            auto period = g_engine.turning() ? 0.9 : 1.8;
+            auto phase = std::fmod(g_ui.time, period) / period;
+            auto spread = ui::ease_out_cubic(phase);
+            ui::disc(g, S(x + 113), S(y + 14), S(3) + std::lround(S(6) * spread), color, 0.35 * (1.0 - spread) * shown);
+        }
+        ui::disc(g, S(x + 113), S(y + 14), S(3), color, shown);
+        text(dc, rc(x + 125, y, 285, 28), g_ui.status_text.c_str(), ui::mix(ui::BG_TOP, color, shown), g_ui.font_body);
     }
 
     if (show_filter && g_state.enabled && !g_state.game_only) {
-        text(dc, rc(x + 414, y, 210, 28), L"Game filter off", ui::DIM, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(x + 414, y, 210, 28), L"Turns in any window", ui::DIM, g_ui.font_small, DT_RIGHT);
     }
 }
 
@@ -596,15 +986,34 @@ static void paint_presets(Gdiplus::Graphics &g, HDC dc)
     const auto chip = (HOME_WIDTH - 2 * MARGIN - gap * (count - 1)) / count;
     section(g, dc, MARGIN, 103, L"TURN SPEED", HOME_WIDTH - 2 * MARGIN);
 
+    // The selection is one amber block that slides between the chips rather
+    // than jumping, and each label takes on the block's colour as it passes.
+    auto at = std::clamp(g_ui.chip_anim < 0.0 ? current : g_ui.chip_anim, 0.0, count - 1.0);
+    auto chip_rect = [&](double i) {
+        auto left = MARGIN + i * (chip + gap);
+        return RECT{S(left), S(131), S(left + chip), S(163)};
+    };
+
     for (int i = 0; i < count; ++i) {
-        auto r = rc(MARGIN + i * (chip + gap), 131, chip, 32);
-        const auto selected = (i == current);
-        const auto hot = hover(ID_SPEED_CHIP, i);
-        ui::chamfer(g, r, S(5), selected ? ui::AMBER_DARK : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), selected ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot));
-        const auto speed = number(g_state.yawspeeds[i], 2);
-        const auto label = (selected ? L"✓ " : L"") + speed + L"°/s";
-        text(dc, r, label.c_str(), selected ? ui::BG : ui::TEXT, g_ui.font_button, DT_CENTER);
+        auto r = chip_rect(i);
+        auto hot = (i == current) ? 0.0 : hover(ID_SPEED_CHIP, i);
+        auto d = sink(press(ID_SPEED_CHIP, i));
+        ui::chamfer(g, ui::inset(r, d, d), S(5), ui::mix(ui::mix(ui::PANEL, ui::PANEL_HOT, hot), ui::FIELD, press(ID_SPEED_CHIP, i) * 0.7), ui::mix(ui::BORDER, ui::AMBER, hot * 0.75));
         hit(ID_SPEED_CHIP, i, r);
+    }
+
+    // With the binds off the selection is still shown, but muted, so the
+    // window doesn't look armed when it isn't.
+    auto off = 1.0 - g_ui.enable_anim;
+    auto d = sink(press(ID_SPEED_CHIP, current));
+    ui::chamfer(g, ui::inset(chip_rect(at), d, d), S(5), ui::mix(ui::AMBER_DARK, ui::PANEL_HOT, off * 0.7), ui::mix(ui::AMBER, ui::BORDER, off * 0.6));
+
+    auto plain = ui::mix(ui::TEXT, ui::DIM, off * 0.6);
+    auto selected = ui::mix(ui::BG, ui::TEXT, off * 0.8);
+    for (int i = 0; i < count; ++i) {
+        auto covered = std::clamp(1.0 - std::abs(at - i), 0.0, 1.0);
+        auto label = number(g_state.yawspeeds[i], 2) + L"°/s";
+        text(dc, chip_rect(i), label.c_str(), ui::mix(plain, selected, covered), g_ui.font_button, DT_CENTER);
     }
 
     wchar_t cycle[64] = L"Not set";
@@ -615,8 +1024,8 @@ static void paint_presets(Gdiplus::Graphics &g, HDC dc)
     if (!win32::get_vk_string(g_state.binds[std::to_underlying(Bind::SPEED)], slow, std::size(slow))) {
         std::wcscpy(slow, L"Not set");
     }
-    text(dc, rc(MARGIN, 169, 280, 24), format(L"Cycle: %ls", cycle).c_str(), ui::DIM, g_ui.font_small);
-    text(dc, rc(MARGIN + 284, 169, 340, 24), format(L"Slow to %ls%%: %ls", number(g_state.anglespeedkey * 100.0, 1).c_str(), slow).c_str(), ui::DIM, g_ui.font_small, DT_RIGHT);
+    text(dc, rc(MARGIN, 169, 280, 24), format(L"%ls cycles speeds", cycle).c_str(), ui::DIM, g_ui.font_small);
+    text(dc, rc(MARGIN + 284, 169, 340, 24), format(L"Hold %ls to turn at %ls%%", slow, number(g_state.anglespeedkey * 100.0, 1).c_str()).c_str(), ui::DIM, g_ui.font_small, DT_RIGHT);
 }
 
 static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
@@ -626,11 +1035,11 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
 
     section(g, dc, MARGIN, 80, L"TURN SPEEDS");
     auto right = S(MARGIN + COLUMN);
-    auto add_w = button_width(dc, L"Add speed");
-    button(g, dc, ID_SPEED_ADD, 0, {right - add_w, S(76), right, S(101)}, L"Add speed", count < MAX_SPEEDS);
+    auto add_w = button_width(dc, L"ADD");
+    button(g, dc, ID_SPEED_ADD, 0, {right - add_w, S(76), right, S(101)}, L"ADD", count < MAX_SPEEDS);
     right -= add_w + S(6);
-    auto remove_w = button_width(dc, L"Remove last");
-    button(g, dc, ID_SPEED_REMOVE, 0, {right - remove_w, S(76), right, S(101)}, L"Remove last", count > 1);
+    auto remove_w = button_width(dc, L"REMOVE");
+    button(g, dc, ID_SPEED_REMOVE, 0, {right - remove_w, S(76), right, S(101)}, L"REMOVE", count > 1);
 
     for (int i = 0; i < count; ++i) {
         auto y = 113 + i * 36;
@@ -639,8 +1048,17 @@ static void paint_speeds(Gdiplus::Graphics &g, HDC dc)
         slider(g, i, rc(MARGIN + 70, y + 5, 196, 18));
         value_box(g, dc, i, rc(MARGIN + 278, y + 2, 64, 24));
         text(dc, rc(MARGIN + 347, y, 24, 28), L"°/s", ui::FAINT, g_ui.font_small);
-        text(dc, rc(MARGIN + 366, y, COLUMN - 366, 28), format(L"%.2f s / 360°", 360.0 / g_state.yawspeeds[i]).c_str(), selected ? ui::TEXT : ui::FAINT, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(MARGIN + 366, y, COLUMN - 366, 28), format(L"360° in %.1f s", 360.0 / g_state.yawspeeds[i]).c_str(), selected ? ui::TEXT : ui::FAINT, g_ui.font_small, DT_RIGHT);
     }
+
+    // The column is mostly empty with a few speeds, so the tips sit right under them.
+    auto y = S(113 + count * 36 + 14);
+    ui::fill(g, {S(MARGIN), y, S(MARGIN + COLUMN), y + 1}, ui::BORDER, 0.35);
+    y += S(14);
+    paragraph(dc, {S(MARGIN), y, S(MARGIN + COLUMN), y},
+              L"Scroll over a slider or a number to nudge it, or click a number to type one in.\n"
+              L"Speeds are in degrees per second, the same unit as cl_yawspeed.",
+              ui::FAINT, g_ui.font_small, true);
 }
 
 static void paint_controls(Gdiplus::Graphics &g, HDC dc)
@@ -655,15 +1073,18 @@ static void paint_controls(Gdiplus::Graphics &g, HDC dc)
         auto r = rc(x, y + 16, 221, 30);
         auto capturing = (g_ui.capturing == i);
         auto hot = hover(ID_BIND, i);
-        ui::chamfer(g, r, S(6), capturing ? ui::FIELD : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), capturing ? ui::AMBER : ui::mix(ui::BORDER, ui::AMBER, hot * 0.8));
+        // A field that is listening for a key pulses gently, so it is obvious where the next press will go.
+        auto listening = g_ui.motion ? ui::mix(ui::AMBER_DARK, ui::AMBER, 0.5 + 0.5 * std::sin(g_ui.time * 6.0)) : ui::AMBER;
+        ui::chamfer(g, r, S(6), capturing ? ui::FIELD : ui::mix(ui::PANEL, ui::PANEL_HOT, hot), capturing ? listening : ui::mix(ui::BORDER, ui::AMBER, hot * 0.8));
 
         if (capturing) {
-            text(dc, {r.left + S(10), r.top, r.right - S(80), r.bottom}, L"Press a key or button", ui::AMBER, g_ui.font_small);
-            text(dc, {r.right - S(76), r.top, r.right - S(10), r.bottom}, L"Esc cancels", ui::DIM, g_ui.font_small, DT_RIGHT);
+            // The field is too narrow for both, so the way out sits on the label line above.
+            text(dc, ui::inset(r, S(12), 0), L"Press a key or mouse button", ui::AMBER, g_ui.font_small);
+            text(dc, rc(x, y, 221, 14), L"Esc to cancel", ui::FAINT, g_ui.font_small, DT_RIGHT);
         } else {
             wchar_t name[64];
             if (!win32::get_vk_string(g_state.binds[i], name, std::size(name))) {
-                std::swprintf(name, std::size(name), L"not set");
+                std::swprintf(name, std::size(name), L"Not set");
             }
             text(dc, ui::inset(r, S(12), 0), name, ui::TEXT, g_ui.font_body);
         }
@@ -673,15 +1094,15 @@ static void paint_controls(Gdiplus::Graphics &g, HDC dc)
 
 static void paint_mouse(Gdiplus::Graphics &g, HDC dc)
 {
-    section(g, dc, RIGHT, 216, L"CALIBRATION");
+    section(g, dc, RIGHT, 216, L"MOUSE");
 
     toggle(g, ID_AUTO_SYNC, rc(RIGHT, 243, 42, 22), g_ui.auto_sync_anim);
-    text(dc, rc(RIGHT + 54, 242, 252, 24), L"Match CS2 settings", ui::TEXT, g_ui.font_body);
+    text(dc, rc(RIGHT + 54, 242, 252, 24), L"Use my CS2 sensitivity", ui::TEXT, g_ui.font_body);
     hit(ID_AUTO_SYNC, 0, rc(RIGHT, 242, 306, 24));
     if (g_state.detected.sensitivity) {
-        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), format(L"CS2 sensitivity: %ls", number(*g_state.detected.sensitivity, 4).c_str()).c_str(), ui::GREEN, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), format(L"Found %ls in CS2", number(*g_state.detected.sensitivity, 4).c_str()).c_str(), ui::GREEN, g_ui.font_small, DT_RIGHT);
     } else {
-        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), L"CS2 settings not found", g_state.auto_sync ? ui::AMBER : ui::FAINT, g_ui.font_small, DT_RIGHT);
+        text(dc, rc(RIGHT + 310, 242, COLUMN - 310, 24), L"Couldn't find CS2", g_state.auto_sync ? ui::AMBER : ui::FAINT, g_ui.font_small, DT_RIGHT);
     }
 
     struct
@@ -689,9 +1110,9 @@ static void paint_mouse(Gdiplus::Graphics &g, HDC dc)
         int slot;
         const wchar_t *label;
     } rows[] = {
-        {SLOT_SENSITIVITY, L"In-game sensitivity"},
+        {SLOT_SENSITIVITY, L"Sensitivity"},
         {SLOT_DPI, L"Mouse DPI"},
-        {SLOT_ANGLESPEEDKEY, L"Slow-down key speed"}
+        {SLOT_ANGLESPEEDKEY, L"Slow turn speed"}
     };
     for (int i = 0; i < std::size(rows); ++i) {
         auto y = 272 + i * 32;
@@ -700,8 +1121,8 @@ static void paint_mouse(Gdiplus::Graphics &g, HDC dc)
         value_box(g, dc, rows[i].slot, rc(RIGHT + 384, y + 2, 74, 24));
     }
 
-    text(dc, rc(RIGHT, 368, 236, 20), format(L"%.0f cm of mouse for a full 360°", 360.0 / g_state.degrees_per_cm()).c_str(), ui::TEXT, g_ui.font_small);
-    text(dc, rc(RIGHT + 240, 368, 136, 20), L"m_yaw (advanced)", ui::FAINT, g_ui.font_small, DT_RIGHT);
+    text(dc, rc(RIGHT, 368, 236, 20), format(L"%.0f cm of mousepad per 360°", 360.0 / g_state.degrees_per_cm()).c_str(), ui::TEXT, g_ui.font_small);
+    text(dc, rc(RIGHT + 240, 368, 136, 20), L"m_yaw", ui::FAINT, g_ui.font_small, DT_RIGHT);
     value_box(g, dc, SLOT_YAW, rc(RIGHT + 384, 366, 74, 24));
 }
 
@@ -710,7 +1131,7 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
     section(g, dc, RIGHT, 402, L"GAMES");
 
     toggle(g, ID_GAME_ONLY, rc(RIGHT, 429, 42, 22), g_ui.game_only_anim);
-    text(dc, rc(RIGHT + 54, 428, COLUMN - 54, 24), L"Turn only in selected games", ui::TEXT, g_ui.font_body);
+    text(dc, rc(RIGHT + 54, 428, COLUMN - 54, 24), L"Only turn in these games", ui::TEXT, g_ui.font_body);
     hit(ID_GAME_ONLY, 0, rc(RIGHT, 428, COLUMN, 24));
 
     // Chips flow left to right and wrap onto a second line when needed.
@@ -746,7 +1167,7 @@ static void paint_games(Gdiplus::Graphics &g, HDC dc)
     }
 
     if (g_state.games.size() < MAX_GAMES) {
-        auto label = L"Add game";
+        auto label = L"ADD GAME";
         button(g, dc, ID_GAME_ADD, 0, place(button_width(dc, label)), label);
     }
 }
@@ -759,27 +1180,38 @@ struct WarningBlock
 
 static constexpr WarningBlock WARNING_BLOCKS[] = {
     {
-        L"WHAT THIS PROGRAM DOES",
-        L"It moves your mouse for you while you hold a turn key. It never reads or changes the game itself, but anti-cheat software can still tell that the movement is not coming from your hand."
+        L"HOW IT WORKS",
+        L"While you hold a turn key, Turnbinds moves your mouse for you. It never reads or changes the game, but anti-cheat can still tell the movement isn't coming from your hand."
     },
     {
-        L"FACEIT AND OTHER THIRD-PARTY ANTI-CHEATS",
-        L"Close this program before you play there. These platforms ban outside scripts and macros that give an advantage, can detect simulated mouse movement, and can ban your account for it."
+        L"FACEIT AND OTHER THIRD-PARTY ANTI-CHEAT",
+        L"Quit Turnbinds before you play there. Those platforms ban scripts and macros that give an edge, they can detect simulated mouse input, and they can ban your account for it."
     },
     {
-        L"VALVE'S OWN SERVERS",
-        L"Valve does not say what VAC looks for, and it can kick players from official matches for automated input. Nobody can promise this is safe in matchmaking."
+        L"VALVE MATCHMAKING",
+        L"Valve doesn't publish what VAC checks for, and automated input can get you kicked from official matches. No one can tell you it's safe there."
     },
     {
-        L"WHERE IT BELONGS",
-        L"Offline practice, and community surf, bhop and movement servers that allow turn binds. Check the rules of the server you join. You use this program at your own risk."
+        L"WHERE TO USE IT",
+        L"Offline practice, and community surf, bhop and movement servers that allow turn binds. Rules differ from server to server, so check first. Using it is at your own risk."
     }
 };
 
 static void primary_button(Gdiplus::Graphics &g, HDC dc, int id, const RECT &r, const wchar_t *label)
 {
-    ui::chamfer(g, r, S(6), ui::mix(ui::mix(ui::AMBER, ui::WHITE, hover(id) * 0.25), ui::AMBER_DARK, press(id) * 0.6), ui::AMBER);
-    text(dc, r, label, ui::BG, g_ui.font_button, DT_CENTER, S(2));
+    auto d = sink(press(id));
+    auto face = ui::inset(r, d, d);
+
+    // A soft amber glow grows underneath on hover.
+    auto hot = hover(id);
+    if (hot > 0.01) {
+        ui::chamfer(g, ui::inset(r, -S(3), -S(3)), S(8), ui::AMBER, ui::AMBER, 0.16 * hot);
+    }
+    ui::chamfer(g, face, S(6), ui::mix(ui::mix(ui::AMBER, ui::WHITE, hot * 0.2), ui::AMBER_DARK, press(id) * 0.6), ui::AMBER);
+
+    auto label_rect = face;
+    OffsetRect(&label_rect, 0, d > 0 ? 1 : 0);
+    text(dc, label_rect, label, ui::BG, g_ui.font_button, DT_CENTER, S(2));
     hit(id, 0, r);
 }
 
@@ -791,6 +1223,7 @@ static RECT overlay_panel(Gdiplus::Graphics &g, int width, int height, double sh
     RECT panel = {x, y, x + width, y + height};
     ui::chamfer(g, panel, S(12), ui::BG_TOP, ui::AMBER);
     hit(ID_OVERLAY_PANEL, 0, panel);
+    g_ui.panel_rect = ui::inset(panel, -1, -1);
     return panel;
 }
 
@@ -800,7 +1233,7 @@ static void paint_warning(Gdiplus::Graphics &g, HDC dc, double shown)
     auto pad = S(28);
     auto inner = width - 2 * pad;
 
-    auto height = pad + S(30) + S(10) + S(20) + S(16);
+    auto height = pad + S(30) + S(14);
     for (auto &block : WARNING_BLOCKS) {
         height += S(14) + S(4) + paragraph(dc, {0, 0, inner, 0}, block.body, 0, g_ui.font_body, false) + S(14);
     }
@@ -812,10 +1245,8 @@ static void paint_warning(Gdiplus::Graphics &g, HDC dc, double shown)
     auto y = panel.top + pad;
 
     ui::warning_sign(g, left, y + S(2), S(26), ui::AMBER, ui::BG_TOP);
-    text(dc, {left + S(38), y, right, y + S(30)}, L"ANTI-CHEAT WARNING", ui::AMBER, g_ui.font_heading, DT_LEFT, S(2));
-    y += S(30) + S(10);
-    text(dc, {left, y, right, y + S(20)}, L"Read this before you play. It takes half a minute.", ui::TEXT, g_ui.font_body);
-    y += S(20) + S(16);
+    text(dc, {left + S(38), y, right, y + S(30)}, L"BEFORE YOU PLAY", ui::AMBER, g_ui.font_heading, DT_LEFT, S(2));
+    y += S(30) + S(14);
 
     for (auto &block : WARNING_BLOCKS) {
         text(dc, {left, y, right, y + S(14)}, block.heading, ui::DIM, g_ui.font_caps, DT_LEFT, S(1));
@@ -825,12 +1256,12 @@ static void paint_warning(Gdiplus::Graphics &g, HDC dc, double shown)
 
     y += S(4);
     auto center = (panel.left + panel.right) / 2;
-    primary_button(g, dc, ID_OVERLAY_CLOSE, {center - S(120), y, center + S(120), y + S(38)}, g_state.warning_seen ? L"CLOSE" : L"I UNDERSTAND");
+    primary_button(g, dc, ID_OVERLAY_CLOSE, {center - S(120), y, center + S(120), y + S(38)}, g_state.warning_seen ? L"CLOSE" : L"GOT IT");
 }
 
 static void paint_game_picker(Gdiplus::Graphics &g, HDC dc, double shown)
 {
-    static constexpr auto EMPTY = L"No other programs are open right now. Start your game, come back to this window and press Refresh.";
+    static constexpr auto EMPTY = L"Nothing to pick from yet. Start your game, then come back here and press Refresh.";
 
     auto width = S(560);
     auto pad = S(28);
@@ -847,7 +1278,7 @@ static void paint_game_picker(Gdiplus::Graphics &g, HDC dc, double shown)
 
     text(dc, {left, y, right, y + S(30)}, L"ADD A GAME", ui::AMBER, g_ui.font_heading, DT_LEFT, S(2));
     y += S(30) + S(8);
-    text(dc, {left, y, right, y + S(20)}, L"Pick your game from the programs that are open right now.", ui::TEXT, g_ui.font_body);
+    text(dc, {left, y, right, y + S(20)}, L"Pick it from the windows that are open. Not listed? Start it first.", ui::TEXT, g_ui.font_body);
     y += S(20) + S(14);
 
     if (count == 0) {
@@ -868,18 +1299,120 @@ static void paint_game_picker(Gdiplus::Graphics &g, HDC dc, double shown)
     button(g, dc, ID_OVERLAY_CLOSE, 0, {right - S(150), y, right, y + S(34)}, L"CANCEL");
 }
 
+// Only the controls whose purpose isn't obvious from their label get a tip.
+static const wchar_t *tip_text(int id, int index)
+{
+    switch (id) {
+    case ID_ENABLE:
+        return L"The master switch. While it's off, Turnbinds never touches your mouse.";
+    case ID_AUTO_SYNC:
+        return L"Takes your sensitivity and m_yaw from CS2's saved settings, so you don't have to type them in.";
+    case ID_GAME_ONLY:
+        return L"Turns only while one of these games is the active window. Off, the binds work everywhere.";
+    case ID_BIND:
+        return L"Click, then press the key or mouse button you want. Esc leaves it as it was.";
+    case ID_SPEED_REMOVE:
+        return L"Removes the bottom speed.";
+    case ID_GAME_REMOVE:
+        return L"Take this game off the list.";
+    case ID_SLIDER:
+    case ID_VALUE:
+        switch (index) {
+        case SLOT_SENSITIVITY:
+            return L"Your in-game sensitivity. Turnbinds needs it to turn at the speeds you set.";
+        case SLOT_DPI:
+            return L"Your mouse's DPI, from its own software. Only used for the cm per 360° figure.";
+        case SLOT_ANGLESPEEDKEY:
+            return L"How fast you turn while holding the slow-turn key, as a share of the current speed.";
+        case SLOT_YAW:
+            return L"Leave this at 0.022 unless you've changed m_yaw in the game.";
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+static void paint_tip(Gdiplus::Graphics &g, HDC dc, const RECT &client)
+{
+    auto body = (g_ui.tip_anim > 0.0) ? tip_text(g_ui.tip_id, g_ui.tip_index) : nullptr;
+    const Hit *anchor = nullptr;
+    for (auto &h : g_ui.hits) {
+        if (h.id == g_ui.tip_id && h.index == g_ui.tip_index) {
+            anchor = &h;
+        }
+    }
+    if (body == nullptr || anchor == nullptr) {
+        SetRectEmpty(&g_ui.tip_rect);
+        return;
+    }
+
+    // As narrow as the text allows, up to a comfortable reading width.
+    auto pad_x = S(11);
+    auto pad_y = S(7);
+    RECT measure = {0, 0, S(250), 0};
+    auto prev = SelectObject(dc, g_ui.font_small);
+    DrawTextW(dc, body, -1, &measure, DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+    SelectObject(dc, prev);
+    auto w = ui::width(measure) + 2 * pad_x;
+    auto h = ui::height(measure) + 2 * pad_y;
+
+    // Below the control, centred on it, or above it if there's no room below.
+    auto &a = anchor->rect;
+    auto x = std::clamp(static_cast<int>(a.left + a.right - w) / 2, S(8), static_cast<int>(client.right) - w - S(8));
+    auto below = (a.bottom + S(8) + h <= client.bottom - S(8));
+    auto y = below ? a.bottom + S(8) : a.top - S(8) - h;
+    y += std::lround((below ? -1 : 1) * S(4) * (1.0 - ui::ease_out_cubic(g_ui.tip_anim)));
+
+    RECT r = {x, y, x + w, y + h};
+    ui::chamfer(g, r, S(5), ui::PANEL, ui::BORDER);
+    paragraph(dc, {r.left + pad_x, r.top + pad_y, r.right - pad_x, r.top + pad_y}, body, ui::TEXT, g_ui.font_small, true);
+    g_ui.tip_rect = ui::inset(r, -1, -1);
+}
+
+// Copies the background gradient into `area`. A full-window GDI+ gradient
+// was the single most expensive thing drawn each frame, so it is rendered
+// once per window size and blitted after that.
+static void paint_background(HDC dc, const RECT &client, const RECT &area)
+{
+    if (g_ui.background == nullptr || g_ui.background_size.cx != client.right || g_ui.background_size.cy != client.bottom) {
+        if (g_ui.background != nullptr) {
+            DeleteObject(g_ui.background);
+        }
+        auto screen = GetDC(nullptr);
+        g_ui.background = CreateCompatibleBitmap(screen, client.right, client.bottom);
+        ReleaseDC(nullptr, screen);
+        g_ui.background_size = {client.right, client.bottom};
+
+        auto memory = CreateCompatibleDC(dc);
+        auto prev = SelectObject(memory, g_ui.background);
+        {
+            // The brush is a little taller than the window: GDI+ gradients wrap
+            // around at their edges and would leave a stray line otherwise.
+            Gdiplus::Graphics g(memory);
+            Gdiplus::LinearGradientBrush brush(Gdiplus::Rect(0, -1, client.right, client.bottom + 2), ui::color(ui::BG_TOP), ui::color(ui::BG), Gdiplus::LinearGradientModeVertical);
+            g.FillRectangle(&brush, 0, 0, static_cast<INT>(client.right), static_cast<INT>(client.bottom));
+        }
+        SelectObject(memory, prev);
+        DeleteDC(memory);
+    }
+
+    auto memory = CreateCompatibleDC(dc);
+    auto prev = SelectObject(memory, g_ui.background);
+    BitBlt(dc, area.left, area.top, ui::width(area), ui::height(area), memory, area.left, area.top, SRCCOPY);
+    SelectObject(memory, prev);
+    DeleteDC(memory);
+}
+
 static void paint(HDC dc, const RECT &client)
 {
+    // The background goes down before GDI+ takes hold of the DC.
+    paint_background(dc, client, client);
+
     Gdiplus::Graphics g(dc);
     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
 
     g_ui.hits.clear();
     g_ui.interactive = (g_ui.overlay == Overlay::NONE);
-
-    // The brush is a little taller than the window: GDI+ gradients wrap
-    // around at their edges and would leave a stray line otherwise.
-    Gdiplus::LinearGradientBrush background(Gdiplus::Rect(0, -1, client.right, client.bottom + 2), ui::color(ui::BG_TOP), ui::color(ui::BG), Gdiplus::LinearGradientModeVertical);
-    g.FillRectangle(&background, 0, 0, static_cast<INT>(client.right), static_cast<INT>(client.bottom));
 
     paint_header(g, dc);
     if (g_ui.settings_open) {
@@ -898,12 +1431,174 @@ static void paint(HDC dc, const RECT &client)
         ui::fill(g, client, RGB(3, 6, 11), 0.74 * g_ui.overlay_anim);
         hit(ID_OVERLAY, 0, client);
 
+        if (!g_ui.draw_panel) {
+            return;
+        }
         if (g_ui.overlay_drawn == Overlay::WARNING) {
             paint_warning(g, dc, g_ui.overlay_anim);
         } else {
             paint_game_picker(g, dc, g_ui.overlay_anim);
         }
     }
+
+    paint_focus(g);
+    if (g_ui.draw_tip) {
+        paint_tip(g, dc, client);
+    }
+}
+
+static std::vector<Band> reveal_bands()
+{
+    // Opening Settings: the header, then the left column, then the right
+    // column top to bottom.
+    constexpr auto SPLIT = RIGHT - 12;
+    return {
+        {0, 0, WIDTH, 64, 0.00},
+        {0, 64, SPLIT, HEIGHT, 0.05},
+        {SPLIT, 64, WIDTH, 210, 0.09},
+        {SPLIT, 210, WIDTH, 397, 0.13},
+        {SPLIT, 397, WIDTH, HEIGHT, 0.17},
+    };
+}
+
+static HBITMAP layer(HDC dc, int i, const RECT &client)
+{
+    if (g_ui.layer_size.cx != client.right || g_ui.layer_size.cy != client.bottom) {
+        for (auto &bitmap : g_ui.layer) {
+            if (bitmap != nullptr) {
+                DeleteObject(bitmap);
+                bitmap = nullptr;
+            }
+        }
+        g_ui.layer_size = {client.right, client.bottom};
+    }
+    if (g_ui.layer[i] == nullptr) {
+        g_ui.layer[i] = CreateCompatibleBitmap(dc, client.right, client.bottom);
+    }
+    return g_ui.layer[i];
+}
+
+static void blend(HDC dest, const RECT &to, HDC source, const RECT &from, double alpha)
+{
+    BLENDFUNCTION fn = {AC_SRC_OVER, 0, static_cast<BYTE>(std::lround(std::clamp(alpha, 0.0, 1.0) * 255.0)), 0};
+    if (fn.SourceConstantAlpha == 0) {
+        return;
+    }
+    GdiAlphaBlend(dest, to.left, to.top, ui::width(to), ui::height(to), source, from.left, from.top, ui::width(from), ui::height(from), fn);
+}
+
+// A memory DC with one of the scratch layers selected, put back on scope exit.
+struct LayerDC
+{
+    HDC dc;
+    HGDIOBJ prev;
+
+    LayerDC(HDC screen, int i, const RECT &client)
+    {
+        dc = CreateCompatibleDC(screen);
+        prev = SelectObject(dc, layer(screen, i, client));
+    }
+
+    ~LayerDC()
+    {
+        SelectObject(dc, prev);
+        DeleteDC(dc);
+    }
+};
+
+static void reveal(HDC screen, HDC frame, const RECT &client);
+
+// Paints a full frame into `frame`, then layers on whatever is mid-animation:
+// the overlay panel fading in over the page, the reveal when Settings opens,
+// and the waves. The finished picture is left in `frame`.
+static void compose(HDC screen, HDC frame, const RECT &client)
+{
+    if (g_ui.motion && g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) {
+        // The page without the panel is painted first, because the full
+        // paint has to come last: it leaves the hit areas behind for the mouse.
+        LayerDC page(screen, 0, client);
+        g_ui.draw_panel = false;
+        paint(page.dc, client);
+        g_ui.draw_panel = true;
+        paint(frame, client);
+        blend(page.dc, g_ui.panel_rect, frame, g_ui.panel_rect, ui::ease_out_cubic(g_ui.overlay_anim));
+        BitBlt(frame, 0, 0, client.right, client.bottom, page.dc, 0, 0, SRCCOPY);
+    } else if (g_ui.motion && g_ui.tip_anim > 0.0 && g_ui.tip_anim < 1.0) {
+        // Same trick for a tooltip fading in or out.
+        LayerDC page(screen, 0, client);
+        g_ui.draw_tip = false;
+        paint(page.dc, client);
+        g_ui.draw_tip = true;
+        paint(frame, client);
+        if (!IsRectEmpty(&g_ui.tip_rect)) {
+            blend(page.dc, g_ui.tip_rect, frame, g_ui.tip_rect, ui::ease_out_cubic(g_ui.tip_anim));
+        }
+        BitBlt(frame, 0, 0, client.right, client.bottom, page.dc, 0, 0, SRCCOPY);
+    } else {
+        paint(frame, client);
+    }
+
+    // Newly added rows: background first, then the row on top, faded and rising.
+    if (!g_ui.fades.empty()) {
+        LayerDC out(screen, 1, client);
+        BitBlt(out.dc, 0, 0, client.right, client.bottom, frame, 0, 0, SRCCOPY);
+        for (auto &fade : g_ui.fades) {
+            auto t = static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency();
+            auto p = ui::progress(t, 0.0, REVEAL_SWITCH);
+            auto from = rc(fade.rect.left, fade.rect.top, ui::width(fade.rect), ui::height(fade.rect));
+            paint_background(out.dc, client, from);
+            auto to = from;
+            OffsetRect(&to, 0, std::lround(S(6) * (1.0 - ui::ease_out_quint(p))));
+            blend(out.dc, to, frame, from, ui::ease_out_cubic(p));
+        }
+        BitBlt(frame, 0, 0, client.right, client.bottom, out.dc, 0, 0, SRCCOPY);
+    }
+
+    if (revealing()) {
+        reveal(screen, frame, client);
+    }
+
+    // The waves go over everything, last.
+    if (wave_running()) {
+        if (g_ui.wave == Ui::Wave::SURGE) {
+            if (g_ui.surge.width != client.right || g_ui.surge.height != client.bottom) {
+                g_ui.surge = {client.right, client.bottom};
+            }
+            wave::draw_surge(frame, g_ui.surge, wave_time(), [&](HDC dc) {
+                paint_background(dc, client, client);
+            });
+        } else if (g_ui.wave == Ui::Wave::WASH) {
+            wave::draw_wash(frame, client.right, client.bottom, wave_time(), g_ui.wash_quick);
+        }
+    }
+}
+
+// Each band of the page fades and rises into place a moment after the one before it.
+static void reveal(HDC screen, HDC frame, const RECT &client)
+{
+    LayerDC out(screen, 1, client);
+    paint_background(out.dc, client, client);
+
+    auto time = reveal_time();
+    auto length = REVEAL_SWITCH;
+    auto rise = 6.0;
+    for (auto &band : reveal_bands()) {
+        auto p = ui::progress(time, band.delay, length);
+        if (p <= 0.0) {
+            continue;
+        }
+        auto from = rc(band.left, band.top, band.right - band.left, band.bottom - band.top);
+        from.right = std::min(from.right, client.right);
+        from.bottom = std::min(from.bottom, client.bottom);
+        auto to = from;
+        OffsetRect(&to, 0, std::lround(S(rise) * (1.0 - ui::ease_out_quint(p))));
+        to.bottom = std::min(to.bottom, client.bottom);
+        from.bottom = from.top + ui::height(to);
+        if (ui::height(to) > 0) {
+            blend(out.dc, to, frame, from, ui::ease_out_cubic(p));
+        }
+    }
+    BitBlt(frame, 0, 0, client.right, client.bottom, out.dc, 0, 0, SRCCOPY);
 }
 
 static void push_settings()
@@ -1103,6 +1798,7 @@ static void finish_edit(bool commit)
     }
 
     g_state.value(slot) = sanitize(d / slot_range(slot).display_scale, slot);
+    g_ui.flash[slot] = 1.0;
     g_state.on_changed();
 }
 
@@ -1117,7 +1813,19 @@ static void begin_edit(int slot)
     g_ui.editing = slot;
     ShowWindow(g_ui.edit, SW_SHOW);
     SetFocus(g_ui.edit);
-    SendMessageW(g_ui.edit, EM_SETSEL, 0, -1);
+    // Rather than the system's blue selection, a fresh box shows its value in
+    // amber with the caret at the end, and the first key typed replaces it.
+    g_ui.edit_fresh = true;
+    auto end = GetWindowTextLengthW(g_ui.edit);
+    SendMessageW(g_ui.edit, EM_SETSEL, end, end);
+}
+
+static void set_edit_fresh(bool fresh)
+{
+    if (g_ui.edit_fresh != fresh) {
+        g_ui.edit_fresh = fresh;
+        InvalidateRect(g_ui.edit, nullptr, true);
+    }
 }
 
 static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
@@ -1130,11 +1838,32 @@ static LRESULT CALLBACK edit_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lP
             finish_edit(wParam == VK_RETURN);
             return 0;
         }
+        // Tab keeps the value and moves on, as it would in any form.
+        if (wParam == VK_TAB) {
+            finish_edit(true);
+            move_focus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            return 0;
+        }
+        // Moving the caret means the user wants to edit, not replace.
+        if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_HOME || wParam == VK_END) {
+            set_edit_fresh(false);
+        }
+        break;
+    case WM_LBUTTONDOWN:
+        set_edit_fresh(false);
         break;
     case WM_CHAR:
         // The edit control would beep on these.
-        if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
+        if (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB) {
             return 0;
+        }
+        // The first key typed into a fresh box replaces what was there.
+        if (g_ui.edit_fresh && (wParam == VK_BACK || wParam >= L' ')) {
+            set_edit_fresh(false);
+            SetWindowTextW(hwnd, L"");
+            if (wParam == VK_BACK) {
+                return 0;
+            }
         }
         break;
     case WM_KILLFOCUS:
@@ -1161,6 +1890,7 @@ static void nudge(int slot, int steps)
     }
     auto value = g_state.value(slot) + steps * slot_range(slot).step;
     g_state.value(slot) = sanitize(std::round(value * 1e6) / 1e6, slot);
+    g_ui.flash[slot] = 1.0;
     g_state.on_changed();
 }
 
@@ -1185,10 +1915,17 @@ static void open_overlay(Overlay overlay)
     if (!was_expanded) {
         resize_view();
     }
+
+    // Focus moves into the panel, onto its way out, and comes back on close.
+    g_ui.return_id = g_ui.focus_id;
+    g_ui.return_index = g_ui.focus_index;
+    set_focus(ID_OVERLAY_CLOSE, 0);
 }
 
 static void close_overlay()
 {
+    set_focus(g_ui.return_id, g_ui.return_index);
+    g_ui.return_id = ID_NONE;
     g_ui.overlay = Overlay::NONE;
     if (!expanded_view()) {
         g_ui.overlay_anim = 0.0;
@@ -1217,6 +1954,15 @@ static void click(int id, int index)
         finish_edit(true);
         g_ui.settings_open = !g_ui.settings_open;
         resize_view();
+        if (g_ui.settings_open) {
+            // Cuts short a wash still running from the last exit.
+            if (g_ui.wave == Ui::Wave::WASH) {
+                g_ui.wave = Ui::Wave::NONE;
+            }
+            start_reveal();
+        } else {
+            start_wash();
+        }
         break;
     case ID_SPEED_CHIP:
         g_engine.set_current(index);
@@ -1225,6 +1971,11 @@ static void click(int id, int index)
     case ID_SPEED_ADD:
         g_state.yawspeeds.push_back(std::min(g_state.yawspeeds.back() + 45.0, slot_range(0).slider_max));
         g_state.on_changed();
+        if (g_ui.motion) {
+            // Must match the row layout in paint_speeds().
+            auto y = 113 + (static_cast<int>(g_state.yawspeeds.size()) - 1) * 36;
+            g_ui.fades.push_back({{MARGIN, y - 2, MARGIN + COLUMN, y + 30}, win32::performance_counter()});
+        }
         break;
     case ID_SPEED_REMOVE:
         g_state.yawspeeds.pop_back();
@@ -1286,6 +2037,67 @@ static void click(int id, int index)
     }
 }
 
+// Keyboard control: Tab moves focus, Enter or Space presses, arrows adjust.
+// Returns whether the key was used.
+static bool focus_key(WPARAM vk, bool repeat)
+{
+    // A panel that is still fading in can't be read yet, so it can't be answered either.
+    if (g_ui.overlay != Overlay::NONE && (intro_running() || g_ui.overlay_anim < 0.5)) {
+        return false;
+    }
+
+    auto shift = GetKeyState(VK_SHIFT) < 0;
+    if (vk == VK_TAB) {
+        move_focus(shift ? -1 : 1);
+        return true;
+    }
+
+    // The number keys pick a speed directly, from anywhere outside a panel.
+    int count = g_state.yawspeeds.size();
+    if (g_ui.overlay == Overlay::NONE && vk >= '1' && vk < '1' + count) {
+        click(ID_SPEED_CHIP, vk - '1');
+        return true;
+    }
+
+    auto h = focused_hit();
+    if (h == nullptr) {
+        return false;
+    }
+    auto id = h->id;
+    auto index = h->index;
+
+    if (vk == VK_RETURN || vk == VK_SPACE) {
+        // One press per keypress: holding Space mustn't flick a switch back and forth.
+        if (id == ID_SLIDER || repeat) {
+            return true;
+        }
+        g_ui.keyboard = true;
+        g_ui.press[id][index] = 1.0;
+        click(id, index);
+        return true;
+    }
+
+    auto up = (vk == VK_RIGHT || vk == VK_UP);
+    auto down = (vk == VK_LEFT || vk == VK_DOWN);
+    if (!up && !down) {
+        return false;
+    }
+    g_ui.keyboard = true;
+
+    if (id == ID_SLIDER || id == ID_VALUE) {
+        nudge(index, (up ? 1 : -1) * (shift ? 10 : 1));
+        return true;
+    }
+    if (id == ID_SPEED_CHIP) {
+        // The chips behave like a radio group: arrows move the selection with the focus.
+        auto next = std::clamp(index + (up ? 1 : -1), 0, count - 1);
+        click(ID_SPEED_CHIP, next);
+        set_focus(ID_SPEED_CHIP, next);
+        return true;
+    }
+    return false;
+}
+
 // Shift, Ctrl and Alt arrive without a side. Binds are stored per side.
 static int sided_vk(WPARAM vk, LPARAM lParam)
 {
@@ -1328,10 +2140,107 @@ static void animate(double dt)
         }
     }
 
-    ui::ease(g_ui.enable_anim, g_state.enabled ? 1.0 : 0.0, dt, 12.0);
-    ui::ease(g_ui.auto_sync_anim, g_state.auto_sync ? 1.0 : 0.0, dt, 16.0);
-    ui::ease(g_ui.game_only_anim, g_state.game_only ? 1.0 : 0.0, dt, 16.0);
-    ui::ease(g_ui.overlay_anim, g_ui.overlay != Overlay::NONE ? 1.0 : 0.0, dt, 14.0);
+    g_ui.time += dt;
+
+    for (int i = 0; i < 4; ++i) {
+        ui::ease(g_ui.ring[i], g_ui.ring_target[i], dt, g_ui.motion ? 26.0 : 1e6);
+    }
+    ui::ease(g_ui.ring_alpha, g_ui.ring_shown ? 1.0 : 0.0, dt, g_ui.motion ? 20.0 : 1e6);
+
+    // With animations turned off in Windows, things change state instantly.
+    auto rate = [](double r) { return g_ui.motion ? r : 1e6; };
+    ui::ease(g_ui.enable_anim, g_state.enabled ? 1.0 : 0.0, dt, rate(12.0));
+    ui::ease(g_ui.auto_sync_anim, g_state.auto_sync ? 1.0 : 0.0, dt, rate(16.0));
+    ui::ease(g_ui.game_only_anim, g_state.game_only ? 1.0 : 0.0, dt, rate(16.0));
+
+    // On first launch the warning waits for the intro to finish rather than fighting it.
+    auto overlay_shown = (g_ui.overlay != Overlay::NONE && !intro_running());
+    ui::ease(g_ui.overlay_anim, overlay_shown ? 1.0 : 0.0, dt, rate(11.0));
+
+    int count = g_state.yawspeeds.size();
+    double current = std::clamp(g_engine.current(), 0, count - 1);
+    if (g_ui.chip_anim < 0.0 || g_ui.chip_anim > count - 1) {
+        g_ui.chip_anim = current;
+    }
+    ui::ease(g_ui.chip_anim, current, dt, rate(18.0));
+
+    // Tooltips follow the pointer, or keyboard focus when the keyboard is in use.
+    int source_id = ID_NONE;
+    auto source_index = 0;
+    if (g_ui.keyboard) {
+        source_id = g_ui.focus_id;
+        source_index = g_ui.focus_index;
+    } else if (g_ui.tracking && g_ui.down_id == ID_NONE) {
+        source_id = g_ui.hot_id;
+        source_index = g_ui.hot_index;
+    }
+    if (source_id != g_ui.tip_source_id || source_index != g_ui.tip_source_index) {
+        g_ui.tip_source_id = source_id;
+        g_ui.tip_source_index = source_index;
+        g_ui.tip_rest = 0.0;
+    } else {
+        g_ui.tip_rest += dt;
+    }
+    auto tip_wanted = g_ui.tip_rest > 0.6 && g_ui.overlay == Overlay::NONE && g_ui.editing == -1 && g_ui.capturing == -1
+        && tip_text(source_id, source_index) != nullptr;
+    if (tip_wanted && (source_id != g_ui.tip_id || source_index != g_ui.tip_index)) {
+        // A different control: the old tip goes at once, the new one fades in.
+        g_ui.tip_id = source_id;
+        g_ui.tip_index = source_index;
+        g_ui.tip_anim = 0.0;
+    }
+    ui::ease(g_ui.tip_anim, tip_wanted ? 1.0 : 0.0, dt, rate(tip_wanted ? 16.0 : 24.0));
+
+    for (auto &flash : g_ui.flash) {
+        ui::ease(flash, 0.0, dt, rate(5.0));
+    }
+
+    // Status: fade the old one out, swap, fade the new one in. About 120 ms each way.
+    COLORREF color;
+    std::wstring label = status_label(color);
+    if (label != g_ui.status_next || color != g_ui.status_next_color) {
+        g_ui.status_next = label;
+        g_ui.status_next_color = color;
+    }
+    auto changing = (g_ui.status_text != g_ui.status_next || g_ui.status_color != g_ui.status_next_color);
+    auto step = g_ui.motion ? dt * 8.0 : 1.0;
+    if (changing) {
+        g_ui.status_fade = std::max(0.0, g_ui.status_fade - step);
+        if (g_ui.status_fade == 0.0 || g_ui.status_text.empty()) {
+            g_ui.status_text = g_ui.status_next;
+            g_ui.status_color = g_ui.status_next_color;
+            g_ui.status_fade = 0.0;
+        }
+    } else {
+        g_ui.status_fade = std::min(1.0, g_ui.status_fade + step);
+    }
+
+    std::erase_if(g_ui.fades, [](const Ui::Fade &fade) {
+        return static_cast<double>(win32::performance_counter() - fade.start) / win32::performance_counter_frequency() > REVEAL_SWITCH;
+    });
+
+    if (g_ui.wave != Ui::Wave::NONE && !wave_running()) {
+        g_ui.wave = Ui::Wave::NONE;
+    }
+}
+
+static bool animating()
+{
+    int count = g_state.yawspeeds.size();
+    double current = std::clamp(g_engine.current(), 0, count - 1);
+    return intro_running() || revealing() || wave_running() || (g_ui.overlay_anim > 0.0 && g_ui.overlay_anim < 1.0) || g_ui.chip_anim != current
+        || g_ui.status_fade < 1.0 || !g_ui.fades.empty()
+        || (g_ui.tip_anim > 0.0 && g_ui.tip_anim < 1.0)
+        || (g_ui.ring_alpha > 0.0 && g_ui.ring_alpha < 1.0)
+        || (g_ui.ring_alpha > 0.0 && !std::equal(std::begin(g_ui.ring), std::end(g_ui.ring), std::begin(g_ui.ring_target)));
+}
+
+static void read_motion_setting()
+{
+    BOOL enabled = true;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0)) {
+        g_ui.motion = enabled;
+    }
 }
 
 // Sizes the window for the monitor it is on, and shrinks the whole interface
@@ -1396,19 +2305,31 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                     g_ui.buffer_size = {client.right, client.bottom};
                 }
 
+                auto first = g_ui.surge_pending;
+                if (first) {
+                    start_surge(client);
+                }
+
                 auto memory = CreateCompatibleDC(dc);
                 auto prev = SelectObject(memory, g_ui.buffer);
-                paint(memory, client);
+                compose(dc, memory, client);
                 BitBlt(dc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
                 SelectObject(memory, prev);
                 DeleteDC(memory);
+
+                // The window's first paint is slow while everything warms up,
+                // so the surge's clock starts once that frame is on screen
+                // rather than losing its opening to it.
+                if (first) {
+                    g_ui.wave_start = win32::performance_counter();
+                }
             }
 
             EndPaint(hwnd, &ps);
         }
         return 0;
     case WM_CTLCOLOREDIT:
-        SetTextColor(reinterpret_cast<HDC>(wParam), ui::TEXT);
+        SetTextColor(reinterpret_cast<HDC>(wParam), g_ui.edit_fresh ? ui::AMBER : ui::TEXT);
         SetBkColor(reinterpret_cast<HDC>(wParam), ui::FIELD);
         return reinterpret_cast<LRESULT>(g_ui.edit_brush);
     case WM_MOUSEMOVE:
@@ -1438,7 +2359,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         return 0;
     case WM_SETCURSOR:
         if (reinterpret_cast<HWND>(wParam) == hwnd && LOWORD(lParam) == HTCLIENT && g_ui.hot_id != ID_NONE && g_ui.hot_id != ID_OVERLAY && g_ui.hot_id != ID_OVERLAY_PANEL) {
-            SetCursor(LoadCursor(nullptr, IDC_HAND));
+            // Number boxes take typing, so they get the text cursor.
+            SetCursor(LoadCursor(nullptr, g_ui.hot_id == ID_VALUE ? IDC_IBEAM : IDC_HAND));
             return true;
         }
         break;
@@ -1450,12 +2372,28 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return 0;
             }
 
+            POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+            // Nothing to press where the surge hasn't uncovered the page yet.
+            if (!surge_revealed(point)) {
+                return 0;
+            }
+
             finish_edit(true);
             SetFocus(hwnd);
 
-            POINT point = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             auto hit = hit_test(point);
             set_hot(hit);
+
+            // A click hides the focus ring but moves focus, so Tab carries on from here.
+            g_ui.keyboard = false;
+
+            // Clicking means the user knows what they're doing: no tip until the pointer moves on.
+            g_ui.tip_rest = -1e9;
+            g_ui.tip_anim = 0.0;
+            if (hit != nullptr && focusable(hit->id)) {
+                set_focus(hit->id, hit->index);
+            }
             if (hit != nullptr) {
                 g_ui.down_id = hit->id;
                 g_ui.down_index = hit->index;
@@ -1521,10 +2459,19 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         if (uMsg == WM_SYSKEYDOWN) {
             break;
         }
+        if (focus_key(wParam, (lParam & (1 << 30)) != 0)) {
+            InvalidateRect(hwnd, nullptr, false);
+            return 0;
+        }
         if (g_ui.overlay == Overlay::NONE) {
             if (wParam == VK_ESCAPE && g_ui.settings_open) {
                 click(ID_SETTINGS, 0);
             }
+            return 0;
+        }
+        // Until the panel has mostly faded in, nobody can have read it, so
+        // Enter mustn't accept the warning sight unseen.
+        if (intro_running() || g_ui.overlay_anim < 0.5) {
             return 0;
         }
         if (wParam == VK_ESCAPE) {
@@ -1533,12 +2480,12 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             click(ID_OVERLAY_CLOSE, 0);
         }
         return 0;
-    case WM_TIMER:
+    case WM_APP_FRAME:
         {
+            g_frame_pending = false;
             auto time = win32::performance_counter();
             auto dt = std::min(0.25, static_cast<double>(time - g_ui.tick_time) / win32::performance_counter_frequency());
             g_ui.tick_time = time;
-            ++g_ui.tick;
 
             // Also poll, for buttons pressed while the cursor is outside the window.
             if (g_ui.capturing != -1) {
@@ -1548,13 +2495,24 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
                 }
             }
 
-            if (g_ui.tick % 15 == 0) {
+            // Housekeeping runs on the clock, not per frame: the frame rate
+            // follows the display, which may be anything from 60 to 240 Hz.
+            auto every = [dt](double &timer, double interval) {
+                timer += dt;
+                if (timer < interval) {
+                    return false;
+                }
+                timer = std::fmod(timer, interval);
+                return true;
+            };
+            static double cursor_timer, detect_timer, save_timer, idle_timer;
+            if (every(cursor_timer, 0.25)) {
                 win32::CursorVisibilityObserver::refresh();
             }
-            if (g_ui.tick % 180 == 0) {
+            if (every(detect_timer, 3.0)) {
                 g_state.detect();
             }
-            if (g_ui.dirty && g_ui.tick % 60 == 0) {
+            if (every(save_timer, 1.0) && g_ui.dirty) {
                 save();
             }
 
@@ -1567,8 +2525,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             }
             animate(dt);
 
-            // Full frame rate only while someone can be looking at it.
-            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || g_ui.tick % 8 == 0)) {
+            // Full frame rate only while someone can be looking at it; a
+            // background window just keeps its status current.
+            auto idle_redraw = every(idle_timer, 0.125);
+            if (!IsIconic(hwnd) && (GetForegroundWindow() == hwnd || animating() || idle_redraw)) {
                 InvalidateRect(hwnd, nullptr, false);
             }
         }
@@ -1581,6 +2541,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             fit_window(hwnd, HIWORD(wParam), &position);
         }
         return 0;
+    case WM_SETTINGCHANGE:
+        read_motion_setting();
+        break;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
@@ -1603,7 +2566,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     // Two copies would both move the mouse. Bring the first one forward instead.
+#ifdef NDEBUG
     CreateMutexW(nullptr, true, L"turnbinds_instance");
+#else
+    // A debug build can run next to the real one while working on the window.
+    CreateMutexW(nullptr, true, L"turnbinds_instance_debug");
+#endif
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         auto existing = FindWindowW(WINDOW_CLASS, nullptr);
         if (existing != nullptr) {
@@ -1675,11 +2643,13 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
     win32::CursorVisibilityObserver cursor_visibility_observer;
     g_engine.start();
 
+    read_motion_setting();
+    g_ui.surge_pending = g_ui.motion;
     g_ui.enable_anim = g_state.enabled;
     g_ui.auto_sync_anim = g_state.auto_sync;
     g_ui.game_only_anim = g_state.game_only;
     g_ui.tick_time = win32::performance_counter();
-    SetTimer(hwnd, 1, 16, nullptr);
+    start_frame_clock(hwnd);
     ShowWindow(hwnd, SW_SHOWNORMAL);
 
     MSG msg;
@@ -1688,6 +2658,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
         DispatchMessageW(&msg);
     }
 
+    stop_frame_clock();
     g_engine.stop();
     save();
 
